@@ -90,32 +90,40 @@ while ($line = fgets($fp)) {
         unlink(__DIR__ . '/tmp.doc');
     }
 
-    $txt_target = __DIR__ . "/meet-proceeding-txt/{$meet_obj->id}.txt";
-    if (!file_exists($txt_target) 
-        or strpos(file_get_contents($txt_target), '503 Service') !== false
-        or strpos(file_get_contents($txt_target), 'error code: 520') !== false
-        or strpos(file_get_contents($txt_target), 'Proxy Error') !== false
-    ) {
-        $cmd = sprintf("env https_proxy= http_proxy= curl -T %s -H %s -H 'Accept: text/plain' https://tika.api.openfun.dev/tika > %s", escapeshellarg($doc_target), escapeshellarg('X-Api-Key: ' . getenv('OPENFUN_API_KEY')), escapeshellarg(__DIR__ . '/tmp.txt'));
+    // tika 轉文字與 HTML；轉檔服務回錯誤（429、503…）時不寫檔，下次 cron 再轉，不影響其他會議
+    foreach (['txt' => 'text/plain', 'html' => 'text/html'] as $ext => $accept) {
+        $target = __DIR__ . "/meet-proceeding-{$ext}/{$meet_obj->id}.{$ext}";
+        if (file_exists($target) and !tikaFailed($target)) {
+            continue;
+        }
+        $tmp = __DIR__ . "/tmp.{$ext}";
+        $cmd = sprintf("env https_proxy= http_proxy= curl -sS -f -T %s -H %s -H %s https://tika.api.openfun.dev/tika -o %s",
+            escapeshellarg($doc_target),
+            escapeshellarg('X-Api-Key: ' . getenv('OPENFUN_API_KEY')),
+            escapeshellarg('Accept: ' . $accept),
+            escapeshellarg($tmp)
+        );
         system($cmd, $ret);
-        if ($ret) {
-            throw new Exception("轉檔失敗: " . $doc_file);
+        if ($ret or !file_exists($tmp) or tikaFailed($tmp)) {
+            error_log("轉檔失敗，下次再試: {$doc_target} ({$ext})");
+            @unlink($tmp);
+            continue;
         }
-        copy(__DIR__ . '/tmp.txt', $txt_target);
-        if (strpos(file_get_contents($txt_target), '503 Service') !== false) {
-            throw new Exception("轉檔失敗: " . $doc_file);
-        }
-        unlink(__DIR__ . '/tmp.txt');
+        rename($tmp, $target);
     }
+}
 
-    $html_target = __DIR__ . "/meet-proceeding-html/{$meet_obj->id}.html";
-    if (!file_exists($html_target)) {
-        $cmd = sprintf("env https_proxy= http_proxy= curl -T %s -H %s -H 'Accept: text/html' https://tika.api.openfun.dev/tika > %s", escapeshellarg($doc_target), escapeshellarg('X-Api-Key: ' . getenv('OPENFUN_API_KEY')), escapeshellarg(__DIR__ . '/tmp.html'));
-        system($cmd, $ret);
-        if ($ret) {
-            throw new Exception("轉檔失敗: " . $doc_file);
-        }
-        copy(__DIR__ . '/tmp.html', $html_target);
-        unlink(__DIR__ . '/tmp.html');
+/** 之前 curl 沒加 -f 時把轉檔服務的錯誤頁存成結果，這些要重轉 */
+function tikaFailed($file)
+{
+    if (filesize($file) > 2000) {
+        return false;
     }
+    $content = file_get_contents($file);
+    foreach (['503 Service', 'error code: 520', 'Proxy Error', 'Too Many Requests'] as $error) {
+        if (strpos($content, $error) !== false) {
+            return true;
+        }
+    }
+    return false;
 }
