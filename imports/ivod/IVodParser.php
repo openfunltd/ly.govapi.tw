@@ -97,7 +97,12 @@ class IVodParser
                 // consultToId 只認「立法院第N屆第N會期…委員會公聽會（事由：…）」，
                 // 修憲委員會（沒有會期、有「（第N場）」）、全院委員會、「…委員會「…」公聽會」等寫法
                 // 改用公報那邊的比對：屆、委員會、日期與事由相似度
-                $meet_obj = LYLib::findHearingMeet($ivod->{'會議名稱'}, [$ivod->date]);
+                // 名稱沒寫屆別（例：「公民投票法」公聽會(第1場)）就用影片日期推算
+                $hearing_name = $ivod->{'會議名稱'};
+                if (!preg_match('#第\d+屆#u', $hearing_name)) {
+                    $hearing_name = preg_replace('#^(立法院)?#u', '${1}第' . LYLib::termByDate($ivod->date) . '屆', $hearing_name, 1);
+                }
+                $meet_obj = LYLib::findHearingMeet($hearing_name, [$ivod->date]);
                 if ($meet_obj) {
                     // 格式跟 consultToId 一致：標題用影片的會議名稱，不留比對分數
                     $meet_obj->title = $ivod->{'會議名稱'};

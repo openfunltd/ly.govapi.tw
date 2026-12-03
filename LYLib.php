@@ -506,6 +506,18 @@ class LYLib
     }
 
     /**
+     * 日期（Y-m-d）是第幾屆：第 8 屆起每屆 4 年，都從 2 月 1 日就職（第 8 屆 2012-02-01、第 11 屆 2024-02-01）
+     */
+    public static function termByDate($date)
+    {
+        $year = intval(substr($date, 0, 4));
+        if (substr($date, 5, 5) < '02-01') {
+            $year--;
+        }
+        return 8 + intdiv($year - 2012, 4);
+    }
+
+    /**
      * 公聽會的公報紀錄標題對回 meet（公聽會的 meet_id 是「公聽會-會議編號」，名稱裡沒有編號，
      * 要靠屆、委員會、日期（公報目錄的 meetingDate）和「」內的事由相似度去對）。
      * 例：立法院第11屆第6會期內政委員會「都市危險及老舊建築物加速重建條例」及「都市更新條例」修法公聽會紀錄
