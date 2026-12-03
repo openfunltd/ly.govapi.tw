@@ -217,3 +217,7 @@ foreach ([
 }
 Elastic::dbBulkCommit();
 Importer::addImportLog(null, $commit = true);
+
+// 剛上架的影片要在 5 分鐘內反映到會議狀態（AI 轉錄稿產生中／AI 轉錄稿），只算最近 3 天有開的會議
+putenv('days=3');
+system(sprintf('php %s', escapeshellarg(__DIR__ . '/../../imports/meet/enrich-signals.php')));
