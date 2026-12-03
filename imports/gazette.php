@@ -187,4 +187,105 @@ foreach ($list_files as $file) {
         }
     }
 }
+
+// 開放資料 41 的公報目錄沒收「修憲委員會」這一類（例：1157801 第 159-260 頁修憲委員會公聽會（第4場），目錄從第 7 筆跳到第 9 筆），
+// 從 ppg 公報網頁（gazette-detail-html）補回：頁次沒被任何目錄項目涵蓋、標題是修憲委員會公聽會的項目，
+// 議程編號取「前一筆」的下一號（要剛好是空號才補），文件照網頁上的 WORD 連結。
+$gazette_agendas = [];
+foreach ($agendas as $agenda) {
+    $gazette_agendas[$agenda['gazette_id']][] = $agenda;
+}
+foreach ($gazette_agendas as $gazette_id => $list) {
+    $detail_page_file = __DIR__ . '/gazette/gazette-detail-html/' . $gazette_id . '.html';
+    if (!file_exists($detail_page_file)) {
+        continue;
+    }
+    $html = file_get_contents($detail_page_file);
+    if (strpos($html, '修憲委員會') === false) {
+        continue;
+    }
+    $doc = new DOMDocument;
+    @$doc->loadHTML('<?xml encoding="utf-8"?>' . $html);
+    $xpath = new DOMXPath($doc);
+    foreach ($xpath->query('//span[contains(@class,"text-grey")]') as $page_dom) {
+        if (!preg_match('#^(\d+)-(\d+)頁$#u', trim($page_dom->textContent), $m)) {
+            continue;
+        }
+        $page_start = intval($m[1]);
+        $page_end = intval($m[2]);
+        $title_dom = $page_dom->previousSibling;
+        while ($title_dom and trim($title_dom->textContent) === '') {
+            $title_dom = $title_dom->previousSibling;
+        }
+        $title = $title_dom ? trim(preg_replace('#\s+#u', '', $title_dom->textContent)) : '';
+        if (!preg_match('#^(立法院第\d+屆)?修憲委員會公聽會#u', $title)) {
+            continue;
+        }
+        $prev = null;
+        $covered = false;
+        $used_no = [];
+        foreach ($list as $agenda) {
+            $used_no[$agenda['agendaNo']] = true;
+            if ($agenda['pageStart'] <= $page_start and $agenda['pageEnd'] >= $page_end) {
+                $covered = true;
+            }
+            if ($agenda['pageEnd'] <= $page_start and (!$prev or $agenda['agendaNo'] > $prev['agendaNo'])) {
+                $prev = $agenda;
+            }
+        }
+        if ($covered) {
+            continue;
+        }
+        $agenda_no = $prev ? $prev['agendaNo'] + 1 : 1;
+        if (isset($used_no[$agenda_no])) {
+            error_log("修憲委員會補公報目錄：{$gazette_id} 第 {$page_start}-{$page_end} 頁的議程編號 {$agenda_no} 已被使用，略過");
+            continue;
+        }
+        $link_dom = $page_dom->nextSibling;
+        while ($link_dom and $link_dom->nodeType != XML_ELEMENT_NODE) {
+            $link_dom = $link_dom->nextSibling;
+        }
+        $doc_urls = [];
+        foreach ($link_dom ? $xpath->query('.//a', $link_dom) : [] as $a_dom) {
+            if (preg_match('#/(\d{3})/(\d+)/(LCIDC01_\d+_\d+\.doc)$#', $a_dom->getAttribute('href'), $mm)) {
+                // 跟開放資料同一種網址
+                $doc_urls[] = "https://ppg.ly.gov.tw/ppg/download/communique1/work/{$mm[1]}/{$mm[2]}/{$mm[3]}";
+            }
+        }
+        if (!$doc_urls) {
+            continue;
+        }
+        $base = $prev ?: $list[0];
+        $agenda_id = sprintf("%s_%05d", $gazette_id, $agenda_no);
+        $agenda = [
+            'comYear' => $base['comYear'],
+            'comVolume' => $base['comVolume'],
+            'comBookId' => $base['comBookId'],
+            'term' => $base['term'],
+            'sessionPeriod' => $base['sessionPeriod'],
+            'sessionTimes' => null,
+            'meetingTimes' => null,
+            'agendaNo' => $agenda_no,
+            'agendaType' => 3,  // 委員會紀錄
+            'meetingDate' => [],
+            'subject' => $title,
+            'pageStart' => $page_start,
+            'pageEnd' => $page_end,
+            'selectTerm' => $base['selectTerm'] ?? null,
+            'agenda_id' => $agenda_id,
+            'gazette_id' => $gazette_id,
+            'source' => 'ppg公報網頁',
+            'docUrls' => $doc_urls,
+        ];
+        $data_file = __DIR__ . "/gazette/gazette-agenda-data/{$agenda_id}.json";
+        $new_json = json_encode($agenda, JSON_UNESCAPED_UNICODE);
+        if (!file_exists($data_file) or file_get_contents($data_file) !== $new_json) {
+            error_log("修憲委員會補公報目錄：{$agenda_id} p{$page_start}-{$page_end} {$title}");
+            file_put_contents($data_file, $new_json);
+            Elastic::dbBulkInsert('gazette_agenda', $agenda_id, $agenda);
+        }
+        // 同一期有兩場時，下一場的「前一筆」與已用編號要算進這一筆
+        $list[] = $agenda;
+    }
+}
 Elastic::dbBulkCommit();
