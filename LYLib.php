@@ -564,7 +564,7 @@ class LYLib
             $ret = Elastic::dbQuery('/{prefix}meet/_search', 'POST', json_encode([
                 'size' => 1000,
                 'query' => ['bool' => ['filter' => $filter]],
-                '_source' => ['meet_id', 'committees', 'dates', 'title', 'meet_data.meetingName', 'meet_data.meetingContent'],
+                '_source' => ['meet_id', 'committees', 'dates', 'title', 'sessionPeriod', 'meet_data.meetingName', 'meet_data.meetingContent'],
             ]));
             foreach ($ret->hits->hits as $hit) {
                 $meet = $hit->_source;
@@ -610,6 +610,7 @@ class LYLib
             $obj->id = $best->meet_id;
             $obj->type = '公聽會';
             $obj->term = $term;
+            $obj->sessionPeriod = isset($best->sessionPeriod) ? intval($best->sessionPeriod) : null;
             $obj->title = $best->title;
             $obj->committees = (array)($best->committees ?? []);
             $obj->tmpMeeting = null;

@@ -88,11 +88,22 @@ class IVodParser
                 $ivod->meet = $meet_obj;
             } catch (Exception $e) {
             }
-        } elseif (strpos($ivod->{'會議名稱'}, '公聽會')) {
+        } elseif (strpos($ivod->{'會議名稱'}, '公聽會') and strpos($name, '全體委員會議') === false) {
+            // 事由提到公聽會的「第N次全體委員會議」是一般委員會，走下面 meetNameToId
             try {
                 $meet_obj = LYLib::consultToId('ivod', $ivod, '公聽會');
                 $ivod->meet = $meet_obj;
             } catch (Exception $e) {
+                // consultToId 只認「立法院第N屆第N會期…委員會公聽會（事由：…）」，
+                // 修憲委員會（沒有會期、有「（第N場）」）、全院委員會、「…委員會「…」公聽會」等寫法
+                // 改用公報那邊的比對：屆、委員會、日期與事由相似度
+                $meet_obj = LYLib::findHearingMeet($ivod->{'會議名稱'}, [$ivod->date]);
+                if ($meet_obj) {
+                    // 格式跟 consultToId 一致：標題用影片的會議名稱，不留比對分數
+                    $meet_obj->title = $ivod->{'會議名稱'};
+                    unset($meet_obj->score);
+                    $ivod->meet = $meet_obj;
+                }
             }
         } else {
             try {
