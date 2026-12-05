@@ -671,6 +671,16 @@ class BillParser
                 $col_pos = [
                     '說明' => array_search('說明', $values),
                 ];
+                // 表頭欄數，以及第一個提案欄（行政院提案、各委員提案條文…）的位置
+                // 資料列的提案欄常被拆成好幾格，位在提案欄之後的欄位（現行法、說明）要往後位移
+                $header_count = count($values);
+                $proposal_pos = null;
+                foreach ($values as $idx => $v) {
+                    if ($idx > 0 and strpos($v, '提案') !== false) {
+                        $proposal_pos = $idx;
+                        break;
+                    }
+                }
                 if (is_null($diff)) {
                     $diff = new StdClass;
                     $diff->title = '審查會通過條文';
@@ -712,8 +722,14 @@ class BillParser
             if ($diff_type == '審查會通過條文') {
                 $origin_values = $values;
                 $values = [];
+                $extra = $td_doms->length - $header_count;
                 foreach ($col_pos as $k => $pos) {
-                    if ($col_pos['說明'] != $td_doms->length - 1) {
+                    if ($extra > 0 and !is_null($proposal_pos)) {
+                        // 資料列比表頭多幾格，表示提案欄被拆成好幾格，提案欄之後的欄位跟著位移
+                        if ($pos > $proposal_pos) {
+                            $pos += $extra;
+                        }
+                    } elseif ($col_pos['說明'] != $td_doms->length - 1) {
                         // 如果說明所在的位置不是最後一欄，表示可能欄位有合併儲存格
                         if ($k == '說明' or $k == '現行法') {
                             $pos ++;
@@ -760,7 +776,11 @@ class BillParser
                     $values['說明'] .= $p_dom->nodeValue;
                 }
                 $values['說明'] = trim($values['說明']);
-                if (!array_key_exists('現行法', $values) or !$values['現行法']) {
+                if ((!array_key_exists('現行法', $values) or !$values['現行法'])
+                    and preg_match('#^(第[^　\s]+條(之[^　\s]+)?)[　\s]#u', $values[$cols[0]] ?? '', $matches)) {
+                    // 審查會條文有寫條號就用審查會的
+                    $values['條號'] = $matches[1];
+                } elseif (!array_key_exists('現行法', $values) or !$values['現行法']) {
                     $content = '';
                     // 從說明和增訂以外的欄位取得條號
                     foreach ($td_doms as $pos => $td_dom) {
@@ -786,7 +806,7 @@ class BillParser
                         preg_match_all('#：([^　]*)#u', $content, $matches);
                         $ruleno_values = array_count_values($matches[1]);
                         arsort($ruleno_values);
-                        $values['條號'] = key($ruleno_values);
+                        $values['條號'] = is_null(key($ruleno_values)) ? null : trim(key($ruleno_values));
                         if (strpos(trim($values['條號']), '名稱：') === 0) {
                             $values['條號'] = '名稱';
                         }
