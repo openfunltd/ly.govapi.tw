@@ -135,6 +135,7 @@ foreach ($list as $idx => $v) {
                 $values->{$k} = $docdata->{$k};
             }
         }
+        $values = BillParser::linkProposalBills($values);
         $values = BillParser::linkToLawContent($values);
         break;
     }

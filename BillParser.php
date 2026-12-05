@@ -674,6 +674,7 @@ class BillParser
                 // 表頭欄數，以及第一個提案欄（行政院提案、各委員提案條文…）的位置
                 // 資料列的提案欄常被拆成好幾格，位在提案欄之後的欄位（現行法、說明）要往後位移
                 $header_count = count($values);
+                $header_values = $values;
                 $proposal_pos = null;
                 foreach ($values as $idx => $v) {
                     if ($idx > 0 and strpos($v, '提案') !== false) {
@@ -723,6 +724,7 @@ class BillParser
                 $origin_values = $values;
                 $values = [];
                 $extra = $td_doms->length - $header_count;
+                $used_pos = [];
                 foreach ($col_pos as $k => $pos) {
                     if ($extra > 0 and !is_null($proposal_pos)) {
                         // 資料列比表頭多幾格，表示提案欄被拆成好幾格，提案欄之後的欄位跟著位移
@@ -735,6 +737,7 @@ class BillParser
                             $pos ++;
                         }
                     }
+                    $used_pos[] = $pos;
                     $v = trim($td_doms->item($pos)->nodeValue);
                     $v = preg_replace("#\n +#", '', $v);
                     if ($k == '說明') {
@@ -823,6 +826,38 @@ class BillParser
                     }
                 }
 
+                // 提案對應：這一列在各提案（委員XX等N人提案、行政院提案、修正動議…）中是哪幾條
+                $values['提案對應'] = [];
+                foreach ($td_doms as $pos => $td_dom) {
+                    if (in_array($pos, $used_pos)) {
+                        continue;
+                    }
+                    // 欄位內沒寫「XX提案：」時，用表頭當提案名稱（例：表頭「行政院提案」「委員林俊憲等23人提案」）
+                    $header_label = null;
+                    if (!is_null($proposal_pos)) {
+                        if ($pos <= $proposal_pos) {
+                            $header_idx = $pos;
+                        } elseif ($pos - max($extra, 0) > $proposal_pos) {
+                            $header_idx = $pos - max($extra, 0);
+                        } else {
+                            $header_idx = $proposal_pos + 1;
+                        }
+                        $header_label = preg_replace('#\s#u', '', $header_values[$header_idx] ?? '');
+                        if (substr_count($header_label, '提案') != 1 or !preg_match('#提案(條文)?$#u', $header_label)
+                            or preg_match('#^(各)?委員(等)?提案(條文)?$#u', $header_label)) {
+                            $header_label = null;
+                        } else {
+                            $header_label = preg_replace('#條文$#u', '', $header_label);
+                        }
+                    }
+                    foreach (self::parseProposalCell($td_dom, $header_label) as $label => $rule_nos) {
+                        $values['提案對應'][$label] = array_values(array_unique(array_merge($values['提案對應'][$label] ?? [], $rule_nos)));
+                    }
+                }
+                $values['提案對應'] = array_map(function ($label, $rule_nos) {
+                    return ['提案' => $label, '條號' => $rule_nos];
+                }, array_keys($values['提案對應']), array_values($values['提案對應']));
+
                 // 審查報告列號：這一列在審查報告對照表（去掉標頭）中是第幾列，從 1 開始
                 // 保留送院會等沒有審查會條號的列，可以靠列號維持順序、對應各提案條文
                 $values['審查報告列號'] = count($diff->rows ?? []) + 1;
@@ -846,6 +881,167 @@ class BillParser
         if (!is_null($diff) and !is_null($diff->{'立法種類'})) {
             yield $diff;
         }
+    }
+
+    /**
+     * 解析審查報告對照表中的提案欄位，回傳 [提案 => [條號...]]
+     * 欄位內容是「委員XX等N人提案：」接著該提案的條文，一個欄位可能有好幾個提案
+     */
+    public static function parseProposalCell($td_dom, $default_label = null)
+    {
+        $ret = [];
+        $label = $default_label;
+        $lines = [];
+        foreach ($td_dom->getElementsByTagName('p') as $p_dom) {
+            $lines[] = $p_dom->nodeValue;
+        }
+        if (!$lines) {
+            $lines = explode("\n", $td_dom->nodeValue);
+        }
+        // 名稱列有時寫成「法案名稱：」接著各提案的名稱
+        $name_cell = false;
+        foreach ($lines as $line) {
+            $line = trim(preg_replace('#\s+#u', ' ', $line));
+            if ($line === '') {
+                continue;
+            }
+            if (($label === $default_label) and !count($ret[$label] ?? []) and preg_match('#^(法案)?名稱[：:]$#u', $line)) {
+                $name_cell = true;
+                continue;
+            }
+            if (preg_match('#^(.{2,80}?(提案|修正動議))[：:]\s*(.*)$#u', $line, $matches)) {
+                $label = trim(str_replace(' ', '', $matches[1]));
+                $ret[$label] = $ret[$label] ?? [];
+                $line = trim($matches[3]);
+                if ($line === '') {
+                    continue;
+                }
+            }
+            if (is_null($label)) {
+                continue;
+            }
+            if ($name_cell or preg_match('#^(法案)?名稱[：:]#u', $line)) {
+                $ret[$label][] = '名稱';
+            } elseif (preg_match('#^(第[^ 　]+?條(之[^ 　]+)?)[ 　]#u', $line, $matches)) {
+                $ret[$label][] = $matches[1];
+            } elseif (preg_match('#^(第[^ 　]+?[章節目](之[^ 　]+)?)[ 　]#u', $line, $matches)) {
+                $ret[$label][] = $matches[1];
+            }
+        }
+        return array_filter(array_map('array_unique', $ret));
+    }
+
+    /**
+     * 把審查報告對照表「提案對應」中的提案（委員XX等N人提案）對到關連議案的議案編號
+     */
+    public static function linkProposalBills($values)
+    {
+        if (!($values->{'對照表'} ?? false) or !($values->{'關連議案'} ?? false)) {
+            return $values;
+        }
+        $bills = [];
+        $bill_names = [];
+        foreach ($values->{'關連議案'} as $bill) {
+            $billNo = $bill->billNo ?? $bill->{'議案編號'} ?? null;
+            $name = $bill->{'議案名稱'} ?? '';
+            if (!$billNo) {
+                continue;
+            }
+            if (preg_match('#^(本院)?([^「]+)「#u', $name, $matches)) {
+                $key = preg_replace('#\s#u', '', $matches[2]);
+            } elseif (preg_match('#^(行政院|司法院|考試院|監察院)#u', $name, $matches)) {
+                // 「行政院兵役法施行法第四十五條修正草案」這種沒有「」的寫法
+                $key = $matches[1];
+            } else {
+                continue;
+            }
+            $bills[$key][] = $billNo;
+            $bill_names[$billNo] = $name;
+        }
+        foreach ($values->{'對照表'} as $diff) {
+            // 一份審查報告審好幾部法時，只採用議案名稱有提到這張對照表法律名稱的議案
+            $law_name = $diff->law_name ?? null;
+            $law_billnos = null;
+            if ($law_name) {
+                $law_billnos = array_keys(array_filter($bill_names, function ($name) use ($law_name) {
+                    return strpos($name, $law_name) !== false;
+                }));
+                if (!$law_billnos) {
+                    $law_billnos = null;
+                }
+            }
+            foreach ($diff->rows ?? [] as $idx => $row) {
+                $is_obj = is_object($row);
+                $mapping = $is_obj ? ($row->{'提案對應'} ?? null) : ($row['提案對應'] ?? null);
+                if (!$mapping) {
+                    continue;
+                }
+                foreach ($mapping as $i => $m) {
+                    $m = (object)$m;
+                    $label = $m->{'提案'};
+                    $code = null;
+                    if (preg_match('#[\(（](\d{8})[\)）]#u', $label, $matches)) {
+                        $code = $matches[1];
+                    }
+                    $key = preg_replace('#[\(（][^\)）]*[\)）]#u', '', $label);
+                    $key = preg_replace('#(所提)?(提案|修正動議)$#u', '', $key);
+                    $key = preg_replace('#^本院#u', '', $key);
+                    $key = preg_replace('#^(委員)+#u', '委員', $key);
+                    // 「盧秀燕委員等23人」→「委員盧秀燕等23人」
+                    $key = preg_replace('#^([^委等]+)委員等#u', '委員$1等', $key);
+                    $candidates = $bills[$key] ?? [];
+                    if (!$candidates) {
+                        // 人數不同或沒寫人數（委員侯彩鳳等26人 / 等27人、委員X等提案）：只比第一位提案人，唯一才採用
+                        // 黨團名稱寫法不同（民眾黨黨團 / 台灣民眾黨黨團）：互相包含，唯一才採用
+                        $name = preg_match('#^委員(.+?)等#u', $key, $matches) ? $matches[1] : null;
+                        $hits = [];
+                        foreach ($bills as $bill_key => $billnos) {
+                            if (!is_null($name)) {
+                                if (preg_match('#^委員(.+?)等#u', $bill_key, $matches) and $matches[1] == $name) {
+                                    $hits = array_merge($hits, $billnos);
+                                }
+                            } elseif (strpos($key, '黨團') !== false and (strpos($bill_key, $key) !== false or strpos($key, $bill_key) !== false)) {
+                                $hits = array_merge($hits, $billnos);
+                            }
+                        }
+                        $candidates = $hits;
+                    }
+                    if ($code) {
+                        // 標籤中的 (11021870) 是議案編號第 4~11 碼，名字寫法不同（例：鄭天財 / 鄭天財Sra Kacaw）時也可以靠它對
+                        $all_billnos = $candidates ?: array_merge(...array_values($bills));
+                        $candidates = array_values(array_filter($all_billnos, function ($b) use ($code) {
+                            return substr($b, 3, 8) == $code;
+                        }));
+                    }
+                    $candidates = array_values(array_unique($candidates));
+                    if (!is_null($law_billnos)) {
+                        $candidates = array_values(array_intersect($candidates, $law_billnos));
+                    }
+                    if (count($candidates) > 1) {
+                        // 同一提案人有好幾案（例：委員洪孟楷等17人分別提鐵路法第四條、第四十條修正案），用議案名稱中的條號挑
+                        $hits = array_values(array_filter($candidates, function ($b) use ($bill_names, $m) {
+                            foreach ($m->{'條號'} as $rule_no) {
+                                if (preg_match('#' . preg_quote($rule_no, '#') . '(?!之)#u', $bill_names[$b] ?? '')) {
+                                    return true;
+                                }
+                            }
+                            return false;
+                        }));
+                        if (count($hits) == 1) {
+                            $candidates = $hits;
+                        }
+                    }
+                    $m->{'議案編號'} = count($candidates) == 1 ? $candidates[0] : null;
+                    $mapping[$i] = (array)$m;
+                }
+                if ($is_obj) {
+                    $diff->rows[$idx]->{'提案對應'} = $mapping;
+                } else {
+                    $diff->rows[$idx]['提案對應'] = $mapping;
+                }
+            }
+        }
+        return $values;
     }
 
     public static function parseBillDoc($billNo, $content, $obj = null, $date = null)
