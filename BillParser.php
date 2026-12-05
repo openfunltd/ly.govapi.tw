@@ -823,6 +823,9 @@ class BillParser
                     }
                 }
 
+                // 審查報告列號：這一列在審查報告對照表（去掉標頭）中是第幾列，從 1 開始
+                // 保留送院會等沒有審查會條號的列，可以靠列號維持順序、對應各提案條文
+                $values['審查報告列號'] = count($diff->rows ?? []) + 1;
                 $diff->rows[] = $values;
             } else {
                 if ($td_doms->length != count($cols)) {
