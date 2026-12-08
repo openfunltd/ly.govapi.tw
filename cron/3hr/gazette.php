@@ -14,10 +14,16 @@ foreach ([
     'gazette/crawl.php',
     'gazette/crawl-doc.php',
     'gazette/parse-vote.php',
+    'gazette/parse-sub-documents.py',  // 公報網頁 → 各子文件的 PDF 與頁碼（gazette-data 的 sub_documents），meet 的 enrich-gazette-pdf-links 靠它補 pdf_url；只看最新 30 本，全量要手動跑 --missing
 ] as $script) {
     $cmd = sprintf("php %s",
         escapeshellarg(__DIR__ . '/../../imports/' . $script)
     );
+    if (substr($script, -3) == '.py') {
+        $cmd = sprintf("python3 %s --missing --recent 30",
+            escapeshellarg(__DIR__ . '/../../imports/' . $script)
+        );
+    }
     system($cmd, $ret);
     if ($ret != 0) {
         throw new Exception("Failed to run $cmd");

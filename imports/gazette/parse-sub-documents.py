@@ -7,6 +7,8 @@ parse-sub-documents.py
 Usage:
   python3 parse-sub-documents.py             # 更新所有
   python3 parse-sub-documents.py 1149101 ... # 更新指定 gazette_id
+  python3 parse-sub-documents.py --missing   # 只處理還沒有 sub_documents 的公報
+  python3 parse-sub-documents.py --missing --recent 30  # 只看最新 30 本公報（cron 用，避免每次掃全部 gazette-data）
 """
 
 import sys, json, os, re, glob
@@ -110,11 +112,29 @@ def update_gazette(gazette_id):
 
 
 if __name__ == '__main__':
-    if len(sys.argv) > 1:
-        ids = sys.argv[1:]
+    args = sys.argv[1:]
+    missing_only = '--missing' in args
+    args = [a for a in args if a != '--missing']
+    recent = None
+    if '--recent' in args:
+        i = args.index('--recent')
+        recent = int(args[i + 1])
+        del args[i:i + 2]
+    if args:
+        ids = args
     else:
         ids = [os.path.basename(p).replace('.html', '')
                for p in glob.glob(os.path.join(HTML_DIR, '*.html'))]
+    if recent:
+        # 公報編號 = 卷(3)+期(2)+冊(2)，排序後取最後幾本就是最新的
+        ids = sorted(ids, key=lambda g: (len(g), g))[-recent:]
+    if missing_only:
+        def has_subs(gid):
+            path = os.path.join(DATA_DIR, f'{gid}.json')
+            if not os.path.exists(path):
+                return True  # 沒有 gazette-data 的不處理
+            return bool(json.load(open(path, encoding='utf-8')).get('sub_documents'))
+        ids = [gid for gid in ids if not has_subs(gid)]
 
     updated = unchanged = skipped = 0
     for gid in ids:
