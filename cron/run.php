@@ -10,17 +10,26 @@ if (!is_file($cmd)) {
     throw new Exception("File not found: $cmd");
 }
 $cmd_id = implode('_', array_slice(explode('/', $cmd), -2));
+// 前一輪還在跑多久才算卡住、要砍掉重跑：依排程間隔（3hr 的一輪平常 15～80 分鐘，IO 慢時可能超過 3 小時，不能用 1 小時）
+$kill_after = [
+    '1min' => 3600, '5min' => 3600, '1hr' => 3 * 3600, '3hr' => 6 * 3600,
+][basename(dirname($cmd))] ?? 12 * 3600;
 $pid_file = "/tmp/lycron-{$cmd_id}.pid";
 if (file_exists($pid_file)) {
-    $pid = file_get_contents($pid_file);
+    $pid = intval(file_get_contents($pid_file));
     if ($pid and posix_kill($pid, 0)) {
         $run_time = time() - filemtime($pid_file);
-        if ($run_time > 3600) {
+        if ($run_time > $kill_after) {
             // Kill the stuck process group and remove the PID file so we can re-run.
             posix_kill(-$pid, SIGTERM);   // send SIGTERM to process group
             sleep(3);
             if (posix_kill($pid, 0)) {
                 posix_kill(-$pid, SIGKILL); // force kill if still alive
+                sleep(1);
+            }
+            if (posix_kill($pid, 0)) {
+                // 砍不掉就不要再開一份，免得兩輪同時跑
+                throw new Exception("Already running and cannot kill: $cmd (pid={$pid})");
             }
             unlink($pid_file);
             error_log("run.php: killed stuck {$cmd_id} (pid={$pid}, run_time={$run_time}s)");
@@ -34,7 +43,7 @@ if (file_exists($pid_file)) {
                 "delta" => 0,
                 'output' => [
                     'stdout' => '',
-                    'stderr' => "killed after running over 1 hour ({$run_time}s)",
+                    'stderr' => "killed after running over {$kill_after}s ({$run_time}s)",
                 ],
                 'pid' => $pid,
                 'code' => 255,
@@ -48,6 +57,9 @@ if (file_exists($pid_file)) {
         }
     }
 }
+// 自己開一個 process group（pgid = 自己的 pid），卡住時上面的 posix_kill(-$pid) 才砍得到這一輪底下所有子程序。
+// 原本 pgid 是 cron.php 的，-$pid 找不到 group，舊的一輪沒被砍掉，pid 檔卻被刪掉，結果兩輪同時跑。
+posix_setsid();
 $pid = getmypid();
 file_put_contents($pid_file, $pid);
 
