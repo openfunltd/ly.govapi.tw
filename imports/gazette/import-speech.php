@@ -10,6 +10,7 @@
  *   meet_type=委員會 php import-speech.php       # 只處理某種會議
  *   force=1 php import-speech.php               # 不看狀態檔，全部重做
  *   dry=1 php import-speech.php                 # 只解析、印統計，不寫 ES、不寫狀態檔
+ *   force=1 dry=1 show_pages=1 show_len=200 meet_id=院會-11-5-18 php import-speech.php   # 列出每則發言的頁次與前 200 字
  *   limit=200 php import-speech.php             # 最多處理 N 份文件（背景分批回填用）
  *   pause_every=300 pause_sec=180 php import-speech.php   # 全面重匯用：每處理 N 份停一下（停的時候仍拿著鎖，cron 那輪會跳過）
  *   quiet_hours=0,3,6 ...                       # 這些整點的 :00–:30 不跑（避開 3hr cron 的爬蟲），配合 pause_every 使用
@@ -252,9 +253,14 @@ foreach ($targets as $lcidc_id => $target) {
     if ($dry) {
         printf("%s %s %s %s: %d blocks, %d turns (%d with clip), kinds=%s, time=%s, clips=%d fulls=%d, pages=%s\n", $lcidc_id, implode(',', $meet_ids), $info['date'], $info['chair'],
             $info['blocks'], $info['turns'], $info['turns_with_clip'], json_encode($info['kinds'], JSON_UNESCAPED_UNICODE), json_encode($info['time']), count($clips), count($fulls), json_encode($pstat));
+        if (getenv('dump_json')) {
+            // 測試用：把這份文件解析出的發言整批輸出成 JSON lines（寫到 dump_json 指定的檔案）
+            foreach ($docs as $d) file_put_contents(getenv('dump_json'), json_encode($d, JSON_UNESCAPED_UNICODE) . "\n", FILE_APPEND);
+        }
         if (getenv('show_pages')) {
             foreach ($docs as $d) {
-                printf("  %s p%s-%s %s#%s %s\n", $d['id'] ?? $d['seq'], $d['page_start'] ?? '-', $d['page_end'] ?? '-', $d['pdf_file'] ?? '-', $d['pdf_page'] ?? '-', mb_substr(preg_replace('#\s+#u', ' ', ($d['speaker_raw'] ? $d['speaker_raw'] . '：' : '') . $d['text']), 0, 40));
+                printf("  %s p%s-%s %s#%s %s %s %s\n", $d['id'] ?? $d['seq'], $d['page_start'] ?? '-', $d['page_end'] ?? '-', $d['pdf_file'] ?? '-', $d['pdf_page'] ?? '-',
+                    $d['time_start'] ? substr($d['time_start'], 5, 14) : '--', $d['time_source'] ?? '-', mb_substr(preg_replace('#\s+#u', ' ', ($d['speaker_raw'] ? $d['speaker_raw'] . '：' : '') . $d['text']), 0, intval(getenv('show_len')) ?: 40));
             }
         }
     } else {
