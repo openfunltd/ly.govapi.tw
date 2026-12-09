@@ -5,6 +5,7 @@
  *
  * 原則（2026-11-03 定案，見 PLAN.md「規劃中：會議屬性欄位與公報發言索引」）：
  * - 公報每個字都要落在某個 block，發言者可以是空的；所以全文搜尋在這一階段就有。
+ *   例外：分冊排版標記「（前接第三冊）」不是內容，拿掉。
  * - 單位是「一次發言」不是「一句」。切分沿用 GazetteTranscriptParser::parse() 的 block。
  * - 區塊種類（kind）和發言者分開存：發言／主席程序／附件／議事錄／宣讀表決／標題。
  * - 時間先填規則就能確定的兩種來源：公報時鐘戳記（gazette-clock）與 Clip 起訖（clip），其他 block 用前一個
@@ -16,6 +17,8 @@ class GazetteSpeechParser
 
     // 「某某：」開頭但不是發言者的文件欄位（預算決議的提案人／連署人、公文的主旨／受文者、審查報告的案由／決議…）。
     // 比對前先去掉空白（「地　　點」「主 持 人」）。主持人、協商主持人是真的發言者，不放進來
+    const VOLUME_MARK = '#^[（(](?:前接|後接|續接|接)第.{1,6}冊[）)]$#u';
+
     const NON_SPEAKER_LABELS = [
         '提案人', '連署人', '提案及連署人', '提案委員', '提案', '修正動議', '臨時提案',
         '議事處意見', '本院意見', '本部意見', '案由', '說明', '理由', '增刪理由', '凍結理由', '刪減或凍結理由',
@@ -288,7 +291,26 @@ class GazetteSpeechParser
         $counts = ['gazette-clock' => 0, 'clip' => 0, 'interpolated' => 0, 'none' => 0];
         $turns_with_clip = 0;
 
-        foreach ($ret->blocks as $block_idx => $lines) {
+        $blocks = $ret->blocks;
+        // 分冊排版標記「（前接第三冊）」「（後接第二十四冊）」不是公報內容，整行拿掉
+        foreach ($blocks as $i => $ls) {
+            $blocks[$i] = array_values(array_filter($ls, fn($l) => !preg_match(self::VOLUME_MARK, trim($l))));
+        }
+        // 標題區塊最後的「立法院財政委員會函」是下一段公文的開頭（下一行就是「受文者：」），移到下一個 block
+        $bkeys = array_keys($blocks);
+        if (count($bkeys) > 1) {
+            [$k0, $k1] = $bkeys;
+            $moved = [];
+            while ($blocks[$k0]) {
+                $l = trim(end($blocks[$k0]));
+                if ($l === '') { array_pop($blocks[$k0]); continue; }
+                if (!preg_match('#函$#u', $l) or count($blocks[$k0]) <= 1) break;
+                array_unshift($moved, array_pop($blocks[$k0]));
+            }
+            if ($moved) $blocks[$k1] = array_merge($moved, $blocks[$k1]);
+        }
+
+        foreach ($blocks as $block_idx => $lines) {
             $lines = array_values(array_filter(array_map('trim', $lines), fn($l) => $l !== ''));
             if (!count($lines)) continue;
             $first = $lines[0];
@@ -322,7 +344,8 @@ class GazetteSpeechParser
             $text_lines = $lines;
 
             if ($block_idx == 0 and !count($docs)) {
-                $kind = '標題';
+                // 有會議標題、時間、地點、主席才是標題；沒有的（續冊開頭直接是審查結果、預算表）是附件
+                $kind = (preg_grep('#紀錄|議事錄|^時[\s　]*間|^地[\s　]*點|^主[\s　]*席|^繼續開會#u', $lines)) ? '標題' : '附件';
             } elseif (strpos($first, '段落：議事錄：') === 0) {
                 $kind = '議事錄';
                 $in_minutes = true;
