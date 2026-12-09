@@ -130,20 +130,33 @@ class SeqMap:
             return
         d = stages.fetch(f"{stages.API}/gazette_agenda_doc/{lcidc}/parsed") or {}
         self.lines[lcidc] = d.get("block_lines") or []
-        self.speech[lcidc] = {b["block_line"]: b for b in lyapi_es.speech_blocks(lcidc) if b.get("block_line") is not None}
+        # 一個 block 可能拆成好幾則發言（GazetteSpeechParser 把主席「宣告結果」和「下一個動作」拆開，block_part 0,1,…）
+        self.speech[lcidc] = {}
+        for b in lyapi_es.speech_blocks(lcidc):
+            if b.get("block_line") is not None:
+                self.speech[lcidc].setdefault(b["block_line"], []).append(b)
 
-    def seq(self, lcidc, block_idx):
+    def seq(self, lcidc, block_idx, text=None):
+        """block 對到的發言編號；block 拆成多則時，用段落文字 text 找它在哪一則"""
         self.load(lcidc)
         lines = self.lines[lcidc]
         if block_idx is None or block_idx >= len(lines):
             return None
-        b = self.speech[lcidc].get(lines[block_idx])
-        return b["seq"] if b else None
+        bs = self.speech[lcidc].get(lines[block_idx]) or []
+        if not bs:
+            return None
+        if len(bs) > 1 and text:
+            key = re.sub(r'\s', '', text)[:20]
+            for b in bs:
+                if key and key in re.sub(r'\s', '', b.get("text") or ""):
+                    return b["seq"]
+        return bs[0]["seq"]
 
     def doc(self, lcidc, seq):
-        for b in self.speech.get(lcidc, {}).values():
-            if b["seq"] == seq:
-                return b
+        for bs in self.speech.get(lcidc, {}).values():
+            for b in bs:
+                if b["seq"] == seq:
+                    return b
         return None
 
 
@@ -188,12 +201,12 @@ def from_plenary(r):
         secs = []
         for sec in x.get("sections", []):
             a, b = sec.get("start", 0), sec.get("end", -1)
-            refs = [(p["lcidc"], p["block"]) for p in ps[a:b + 1] if p.get("text")]
+            refs = [(p["lcidc"], p["block"], p["text"]) for p in ps[a:b + 1] if p.get("text")]
             vote = {"item": sec.get("vote_item") or "", "what": sec.get("vote_what") or "", "type": sec.get("vote_type") or ""} if sec.get("vote") else None
             secs.append({"type": disp, "name": sec.get("name", ""), "tags": list(sec.get("tags", [])), "vote": vote,
                          "unit_kind": unit_kind("院會", x["kind"], disp, sec.get("name", ""), vote=bool(vote)), "refs": refs})
         if not secs and ps:
-            refs = [(p["lcidc"], p["block"]) for p in ps if p.get("text")]
+            refs = [(p["lcidc"], p["block"], p["text"]) for p in ps if p.get("text")]
             secs.append({"type": disp, "name": x["name"][:60], "tags": [], "vote": None,
                          "unit_kind": unit_kind("院會", x["kind"], disp, ""), "refs": refs})
         for a in x.get("attachments") or []:
@@ -214,7 +227,7 @@ def from_budget(r):
         for s in d["sessions"]:
             secs = []
             for sec in s["sections"]:
-                refs = [(ps[j]["lcidc"], ps[j]["block"]) for j in range(sec["start"], sec["end"] + 1)
+                refs = [(ps[j]["lcidc"], ps[j]["block"], ps[j]["text"]) for j in range(sec["start"], sec["end"] + 1)
                         if ps[j]["text"] and ps[j]["kind"] in ("say", "seg_qa", "struct", "seg")]
                 secs.append({"type": SB.KIND_ZH.get(s["kind"], s["kind"]), "name": sec["name"], "tags": list(sec["tags"]), "vote": None,
                              "unit_kind": unit_kind("委員會預算審查", s["kind"], s["kind"], sec["name"]), "refs": refs})
@@ -281,17 +294,17 @@ def build_docs(meet_id, meet_type, segmenter, sessions, seqmap, doc_dates, term=
     for sno, s in enumerate(sessions, 1):
         session_dates = set()
         for sec in s["sections"]:
-            for lc, _ in sec["refs"]:
+            for lc, *_ in sec["refs"]:
                 if doc_dates.get(lc):
                     session_dates.add(doc_dates[lc])
         if s.get("date"):
             session_dates.add(s["date"])
         for cno, sec in enumerate(s["sections"], 1):
             by_doc = collections.OrderedDict()
-            for lc, bi in sec["refs"]:
+            for lc, bi, *tx in sec["refs"]:
                 by_doc.setdefault(lc, [])
                 if bi is not None:
-                    q = seqmap.seq(lc, bi)
+                    q = seqmap.seq(lc, bi, tx[0] if tx else None)
                     if q is not None:
                         by_doc[lc].append(q)
             if not by_doc:

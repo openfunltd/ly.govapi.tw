@@ -59,7 +59,7 @@ if (!$dry) {
         Elastic::createIndex('speech', ['properties' => [
             'id' => $kw, 'lcidc_id' => $kw, 'gazette_id' => $kw, 'agenda_id' => $kw, 'meet_id' => $kw, 'meet_type' => $kw,
             'term' => $int, 'sessionPeriod' => $int, 'committees' => $int, 'date' => ['type' => 'date'],
-            'seq' => $int, 'block_line' => $int, 'kind' => $kw,
+            'seq' => $int, 'block_line' => $int, 'block_part' => $int, 'kind' => $kw,
             'section' => ['type' => 'text', 'fields' => ['keyword' => ['type' => 'keyword', 'ignore_above' => 256]]],
             'speaker_raw' => $kw, 'speaker_name' => $kw, 'speaker_role' => $kw, 'speaker_title' => $kw,
             'turn_seq' => $int, 'turn_speaker' => $kw,
@@ -72,7 +72,7 @@ if (!$dry) {
     }
     // 後來加的欄位（已存在的 index 也要補 mapping，不然會被 dynamic mapping 猜成 text／long）
     Elastic::dbQuery('/{prefix}speech/_mapping', 'PUT', json_encode(['properties' => [
-        'pdf_file' => ['type' => 'keyword'], 'pdf_page' => ['type' => 'integer'],
+        'pdf_file' => ['type' => 'keyword'], 'pdf_page' => ['type' => 'integer'], 'block_part' => ['type' => 'integer'],
     ]]));
 }
 

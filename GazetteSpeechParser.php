@@ -13,7 +13,7 @@
  */
 class GazetteSpeechParser
 {
-    const VERSION = 5; // 5: 非發言者的「某某：」與連續附件併成一則、分冊標記、標題判斷、逐則公報頁次（2026-12-09）。2: 原住民族姓名（羅馬拼音、「．」）的委員／官員正規化、委員名對回 legislator 寫法
+    const VERSION = 6; // 6: 主席發言在「宣告結果」後接「新動作」的地方拆成多則（block_part），段落切分才能把結果和下一案分開（2026-12-09）。5: 非發言者的「某某：」與連續附件併成一則、分冊標記、標題判斷、逐則公報頁次（2026-12-09）。2: 原住民族姓名（羅馬拼音、「．」）的委員／官員正規化、委員名對回 legislator 寫法
 
     // 「某某：」開頭但不是發言者的文件欄位（預算決議的提案人／連署人、公文的主旨／受文者、審查報告的案由／決議…）。
     // 比對前先去掉空白（「地　　點」「主 持 人」）。主持人、協商主持人是真的發言者，不放進來
@@ -230,6 +230,23 @@ class GazetteSpeechParser
      * ]
      * @return array [docs(list of array), info(array)]
      */
+    // 主席同一個 block 連講好幾件事（「…本案照案通過。」「現在處理第二案…」），在「宣告結果」之後接「開始新動作」的地方切成多則，
+    // 段落切分才能把結果留在前一案、新動作放到下一案（2026-12-09）
+    const CHAIR_DONE = '#(通過|無異議|沒有異議|處理完畢|宣讀完畢|列入紀錄|列入公報紀錄|照案處理)[^，。：:？]{0,6}[。！]?$#u';
+    const CHAIR_NEXT = '#^(報告院會[，,]\s*)?(?!現在作以下|我們(?:就)?作以下)(現在|我們|接著|繼續|再來|下面|進行|先處理|在進行|請議事人員|請宣讀|請秘書長)#u';
+
+    public static function splitChairLines($lines)
+    {
+        $parts = [[]];
+        foreach ($lines as $i => $l) {
+            if ($i > 0 and preg_match(self::CHAIR_DONE, $lines[$i - 1]) and preg_match(self::CHAIR_NEXT, $l)) {
+                $parts[] = [];
+            }
+            $parts[count($parts) - 1][] = $l;
+        }
+        return $parts;
+    }
+
     public static function build($html, $meta)
     {
         // 不解析表決（parseVote 遇到人名對不上會丟例外，表決另有 gazette_vote index）
@@ -417,6 +434,15 @@ class GazetteSpeechParser
             } elseif ($anchor and in_array($kind, ['發言', '主席程序', '宣讀表決'])) {
                 $time = $anchor; $time_source = 'interpolated';
             }
+            $parts = [$text_lines];
+            if ($speaker_role === '主席' and in_array($kind, ['發言', '主席程序']) and count($text_lines) > 1) {
+                $parts = self::splitChairLines($text_lines);
+            }
+            $block_kind = $kind;
+            foreach ($parts as $part_idx => $text_lines) {
+            if (count($parts) > 1) {
+                $kind = mb_strlen(implode('', $text_lines)) <= 60 ? '主席程序' : '發言';
+            }
             $counts[$time_source ?? 'none'] ++;
 
             $text = implode("\n", $text_lines);
@@ -433,6 +459,7 @@ class GazetteSpeechParser
                 'date' => $date,
                 'seq' => $seq,
                 'block_line' => $ret->block_lines[$block_idx] ?? null,
+                'block_part' => $part_idx,
                 'kind' => $kind,
                 'section' => $section,
                 'speaker_raw' => $speaker_raw,
@@ -462,6 +489,8 @@ class GazetteSpeechParser
             }
             $docs[] = $doc;
             $seq ++;
+            }
+            $kind = $block_kind;
         }
 
         $info = [
