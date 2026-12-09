@@ -17,6 +17,7 @@
  */
 include(__DIR__ . '/../../init.inc.php');
 include(__DIR__ . '/../../imports/Importer.php');
+include(__DIR__ . '/GazettePageLocator.php');
 putenv('https_proxy'); // 只打 ES 和本機／lydata 檔案
 
 $dry = (bool)getenv('dry');
@@ -65,10 +66,14 @@ if (!$dry) {
             'text' => ['type' => 'text'], 'chars' => $int,
             'time_start' => ['type' => 'date'], 'time_source' => $kw, 'clip_id' => $int,
             'video' => ['properties' => ['ivod_id' => $int, 'offset' => $int]],
-            'page_start' => $int, 'page_end' => $int, 'source_url' => $kw, 'imported_at' => ['type' => 'date'],
+            'page_start' => $int, 'page_end' => $int, 'pdf_file' => $kw, 'pdf_page' => $int, 'source_url' => $kw, 'imported_at' => ['type' => 'date'],
         ]]);
         error_log('created speech index');
     }
+    // 後來加的欄位（已存在的 index 也要補 mapping，不然會被 dynamic mapping 猜成 text／long）
+    Elastic::dbQuery('/{prefix}speech/_mapping', 'PUT', json_encode(['properties' => [
+        'pdf_file' => ['type' => 'keyword'], 'pdf_page' => ['type' => 'integer'],
+    ]]));
 }
 
 // ---- 收集要處理的公報子文件：lcidc_id → 會議與公報發言紀錄 ----
@@ -153,7 +158,7 @@ $get_ivods = function($meet_id) use (&$ivod_cache) {
 };
 
 $done = 0; $skipped = 0; $docs_total = 0; $errors = 0; $now = date('c');
-$kinds_total = []; $time_total = [];
+$kinds_total = []; $time_total = []; $page_total = ['hit' => 0, 'fill' => 0, 'none' => 0, 'notxt' => 0];
 foreach ($targets as $lcidc_id => $target) {
     if ($done >= $limit) break;
     $path = $target['html_path'] ?? sprintf('%s/LCIDC01_%s.doc.html', $html_dir, $lcidc_id);
@@ -232,12 +237,26 @@ foreach ($targets as $lcidc_id => $target) {
         foreach ($docs as &$d) $d['date'] = $info['date'];
         unset($d);
     }
+    // 每則的公報印刷頁碼、章節 PDF 頁次（需要整冊 gazette-txt；黨團協商、PDF 轉的文件沒有）
+    $pstat = (empty($target['reflow']) and $meta['gazette_id']) ? GazettePageLocator::locate($docs, $meta['gazette_id'], $meta['page_start']) : null;
+    if ($pstat) {
+        $page_total['hit'] += $pstat['hit'];
+        $page_total['fill'] += $pstat['fill'];
+        $page_total['none'] += count($docs) - $pstat['hit'] - $pstat['fill'];
+    } else {
+        $page_total['notxt'] += count($docs);
+    }
     foreach ($info['kinds'] as $k => $v) $kinds_total[$k] = ($kinds_total[$k] ?? 0) + $v;
     foreach ($info['time'] as $k => $v) $time_total[$k] = ($time_total[$k] ?? 0) + $v;
 
     if ($dry) {
-        printf("%s %s %s %s: %d blocks, %d turns (%d with clip), kinds=%s, time=%s, clips=%d fulls=%d\n", $lcidc_id, implode(',', $meet_ids), $info['date'], $info['chair'],
-            $info['blocks'], $info['turns'], $info['turns_with_clip'], json_encode($info['kinds'], JSON_UNESCAPED_UNICODE), json_encode($info['time']), count($clips), count($fulls));
+        printf("%s %s %s %s: %d blocks, %d turns (%d with clip), kinds=%s, time=%s, clips=%d fulls=%d, pages=%s\n", $lcidc_id, implode(',', $meet_ids), $info['date'], $info['chair'],
+            $info['blocks'], $info['turns'], $info['turns_with_clip'], json_encode($info['kinds'], JSON_UNESCAPED_UNICODE), json_encode($info['time']), count($clips), count($fulls), json_encode($pstat));
+        if (getenv('show_pages')) {
+            foreach ($docs as $d) {
+                printf("  %s p%s-%s %s#%s %s\n", $d['id'] ?? $d['seq'], $d['page_start'] ?? '-', $d['page_end'] ?? '-', $d['pdf_file'] ?? '-', $d['pdf_page'] ?? '-', mb_substr(preg_replace('#\s+#u', ' ', ($d['speaker_raw'] ? $d['speaker_raw'] . '：' : '') . $d['text']), 0, 40));
+            }
+        }
     } else {
         Elastic::dbQuery('/{prefix}speech/_delete_by_query?conflicts=proceed&refresh=true', 'POST', json_encode(['query' => ['term' => ['lcidc_id' => $lcidc_id]]]));
         Elastic::$_bulk_errors = 0;
@@ -275,5 +294,5 @@ if (!$dry) {
         ]);
     }
 }
-error_log(sprintf("處理 %d 份、%d 筆；略過 %d；失敗 %d；kinds=%s；time=%s", $done, $docs_total, $skipped, $errors,
-    json_encode($kinds_total, JSON_UNESCAPED_UNICODE), json_encode($time_total)));
+error_log(sprintf("處理 %d 份、%d 筆；略過 %d；失敗 %d；kinds=%s；time=%s；頁次=%s", $done, $docs_total, $skipped, $errors,
+    json_encode($kinds_total, JSON_UNESCAPED_UNICODE), json_encode($time_total), json_encode($page_total)));
