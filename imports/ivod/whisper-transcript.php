@@ -149,11 +149,34 @@ foreach (glob($ivod_dir . '/ivod-asr-jobs/*.json') ?: [] as $f) {
     $pending[$v] = $info->job_id;
 }
 
+// ASR 回報 done 但沒有任何句子（2024-07～2026-07 有 31 支 Full 是這樣：pyannote、whisperx 都只跑幾秒就 done、結果是空的，
+// 存下來之後因為 ivod-transcript/{id}.json 已存在就永遠不會重跑）：不存，丟掉 job 檔、保留 wav，下一輪 Step 2 會重送。
+// 同一支連續空 3 次（可能真的沒有聲音）才照常存，避免無限重送；次數記在 wav/{id}.wav.asr-empty
+function empty_result_retry($v, $result) {
+    global $ivod_dir, $asr_input_dir;
+    if (!empty($result->result->segments)) return false;
+    $mark = $ivod_dir . "/wav/{$v}.wav.asr-empty";
+    $n = file_exists($mark) ? count(file($mark, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES)) : 0;
+    if ($n >= 2) {
+        error_log("asr empty {$v}: 第 " . ($n + 1) . " 次還是空的，照常存");
+        @unlink($mark);
+        return false;
+    }
+    file_put_contents($mark, date('c') . "\n", FILE_APPEND);
+    @unlink($ivod_dir . "/ivod-asr-jobs/{$v}.json");
+    @unlink($asr_input_dir . "/ivod-{$v}.wav");
+    error_log("asr empty {$v}: done 但沒有句子，下一輪重送（第 " . ($n + 1) . " 次）");
+    return true;
+}
+
 foreach ($pending as $v => $job_id) {
     $result = asr_get($job_id);
     error_log("pending {$v} ({$job_id}): {$result->status}" . ($result->stage ? " stage:{$result->stage}" : ''));
     if ($result->status === 'done') {
-        save_transcript($v, $result);
+        if (!empty_result_retry($v, $result)) {
+            save_transcript($v, $result);
+            @unlink($ivod_dir . "/wav/{$v}.wav.asr-empty");
+        }
         unset($pending[$v]);
     } elseif ($result->status === 'error') {
         error_log("asr error {$v}: " . ($result->error ?? 'unknown'));

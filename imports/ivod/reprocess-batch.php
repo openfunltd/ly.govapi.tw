@@ -187,6 +187,12 @@ foreach ($only_ids as $v) {
         $result = asr_get($job->job_id);
         error_log("{$v} ({$job->job_id}): {$result->status}" . ($result->stage ? " stage:{$result->stage}" : ''));
         if ($result->status === 'done') {
+            if (empty($result->result->segments)) {
+                // 跟 whisper-transcript.php 一樣：done 但沒有句子不蓋掉舊結果，wav 留著可以再跑
+                error_log("{$v}: asr done 但沒有句子，不存");
+                @unlink($asr_path);
+                break;
+            }
             save_transcript($v, $result);
             break;
         }
