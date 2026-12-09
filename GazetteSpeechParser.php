@@ -14,6 +14,49 @@ class GazetteSpeechParser
 {
     const VERSION = 4; // 2: 原住民族姓名（羅馬拼音、「．」）的委員／官員正規化、委員名對回 legislator 寫法
 
+    // 「某某：」開頭但不是發言者的文件欄位（預算決議的提案人／連署人、公文的主旨／受文者、審查報告的案由／決議…）。
+    // 比對前先去掉空白（「地　　點」「主 持 人」）。主持人、協商主持人是真的發言者，不放進來
+    const NON_SPEAKER_LABELS = [
+        '提案人', '連署人', '提案及連署人', '提案委員', '提案', '修正動議', '臨時提案',
+        '議事處意見', '本院意見', '本部意見', '案由', '說明', '理由', '增刪理由', '凍結理由', '刪減或凍結理由',
+        '決議', '決定', '決定事項', '本案決議', '主決議', '附帶決議', '協商結論', '審查結果', '審查會條文', '行政院提案條文',
+        '審查', '繼續審查', '併案審查', '繼續併案審查', '問題', '執行成果',
+        '主旨', '受文者', '速別', '密等及解密條件或保密期限', '發文字號', '發文日期', '正本', '副本',
+        '附件', '附表', '附錄', '註', '※註', '資料來源',
+        '時間', '地點', '在場人員', '協商代表',
+        '單位', '單位名稱', '機關（單位）名稱', '單位、基金名稱', '基金名稱', '名稱', '科目', '科目名稱', '款項目', '款_項_目',
+        '工作計畫', '分支計畫', '歲別', '單位預算書頁次', '本年度預算數',
+    ];
+
+    /**
+     * 「某某：」的某某是不是文件欄位而不是發言者。是的話整段歸成附件，不另開一則發言。
+     * 表決名單（一、贊成者：）不算，留給宣讀表決。
+     */
+    public static function isNonSpeakerLabel($label)
+    {
+        $label = preg_replace('#[\s　]+#u', '', $label);
+        // 書面資料／書面意見有機關或人名，交給發言者那一支處理（區塊種類也是附件，但保留是誰的書面）
+        if ($label === '' or preg_match('#贊成者|反對者|棄權者|表決|書面(?:資料|意見|報告|質詢)$#u', $label)) {
+            return false;
+        }
+        if (in_array($label, self::NON_SPEAKER_LABELS, true)) {
+            return true;
+        }
+        return (bool)preg_match('#^(?:'
+            . '[（(][一二三四五六七八九十百千零〇\d]+[）)]'       // (一)… (1)歐洲司 (七十三)前期計畫…
+            . '|[一二三四五六七八九十百]+、'                       // 一、審查結果
+            . '|\d+[.．、]'                                     // 1.業務總收入 2.歐洲司
+            . '|[①-⑳]'
+            . '|【'                                             // 【V】歲出─【V】減列
+            . '|(?:本項|本案)?(?:通過|新增)(?:臨時提案|決議)'      // 本項通過決議71項
+            . '|本項|本案經'                                     // 本案經提本院第9屆第5會期第8次會議決定
+            . '|第[一二三四五六七八九十百\d]+案$'
+            . '|Q\d*$|註\d+$|表\d+$'
+            . '|科目'
+            . ')#u', $label)
+            or preg_match('#(?:黨團|委員.{1,30}等(?:\d+人)?|共同)(?:再)?(?:提案|修正動議)(?:條文)?$|預算書頁次|預算數$|(?:包括|如下|如次|下列)$#u', $label);
+    }
+
     // 官員／其他身分的職稱，放在姓和名之間（例：林部長佳龍、曾主任委員智勇）
     // 職稱前可加修飾（榮譽理事長、兼任副教授、常務理事、創會理事長、代理主任委員）
     const TITLE_MODIFIER = '(?:榮譽|名譽|創會|兼任|常務|代理|首席|資深|客座|特聘|助理|講座)?';
@@ -285,6 +328,10 @@ class GazetteSpeechParser
                 $in_minutes = true;
                 $section = mb_substr($first, 7);
                 array_shift($text_lines);
+            } elseif (preg_match('#^([^：]{1,40})：#u', $first, $m) and self::isNonSpeakerLabel($m[1])
+                and !preg_match('#表決結果|記名表決|贊成者|反對者|棄權者|表決時間|表決議題#u', implode("\n", $lines))) {
+                // 提案人／連署人／主旨／(一)… 這類文件欄位：整段是附件（議事錄裡的就還是議事錄），文字原樣保留
+                $kind = $in_minutes ? '議事錄' : '附件';
             } elseif (preg_match('#^([^：]{1,25})：(.*)$#us', $first, $m) and array_key_exists($m[1], $persons)) {
                 $speaker_raw = $m[1];
                 [$speaker_name, $speaker_role, $speaker_title] = self::normalizeSpeaker($speaker_raw, $chair_name, $meta['term'] ?? null);
@@ -381,6 +428,15 @@ class GazetteSpeechParser
                 'page_end' => $meta['page_end'] ?? null,
                 'source_url' => $meta['source_url'] ?? null,
             ];
+            // 連續、沒有發言者的附件（預算決議全文、公文…）併成一則：附件裡的「提案人：」「(一)」不該切成上千則
+            $last = count($docs) - 1;
+            if ($kind === '附件' and is_null($speaker_raw) and $last >= 0 and $docs[$last]['kind'] === '附件'
+                and is_null($docs[$last]['speaker_raw']) and $docs[$last]['section'] === $section) {
+                $docs[$last]['text'] .= "\n" . $text;
+                $docs[$last]['chars'] += $doc['chars'];
+                $counts[$time_source ?? 'none'] --;
+                continue;
+            }
             $docs[] = $doc;
             $seq ++;
         }
