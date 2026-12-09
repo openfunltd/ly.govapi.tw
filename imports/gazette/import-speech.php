@@ -13,6 +13,7 @@
  *   limit=200 php import-speech.php             # 最多處理 N 份文件（背景分批回填用）
  *   pause_every=300 pause_sec=180 php import-speech.php   # 全面重匯用：每處理 N 份停一下（停的時候仍拿著鎖，cron 那輪會跳過）
  *   quiet_hours=0,3,6 ...                       # 這些整點的 :00–:30 不跑（避開 3hr cron 的爬蟲），配合 pause_every 使用
+ *   run_window=22-8 ...                         # 只在 22:00–07:59 處理；時段外拿著鎖睡到時段開始（cron 那輪會跳過），隔夜接著跑
  */
 include(__DIR__ . '/../../init.inc.php');
 include(__DIR__ . '/../../imports/Importer.php');
@@ -24,6 +25,15 @@ $limit = intval(getenv('limit')) ?: PHP_INT_MAX;
 $pause_every = intval(getenv('pause_every'));
 $pause_sec = intval(getenv('pause_sec')) ?: 180;
 $quiet_hours = array_map('intval', array_filter(explode(',', (string)getenv('quiet_hours')), 'strlen'));
+$run_window = preg_match('#^(\d{1,2})-(\d{1,2})$#', (string)getenv('run_window'), $m) ? [intval($m[1]), intval($m[2])] : null;
+$in_window = function () use ($run_window) {
+    if (!$run_window) {
+        return true;
+    }
+    [$from, $to] = $run_window;
+    $h = intval(date('G'));
+    return ($from <= $to) ? ($h >= $from and $h < $to) : ($h >= $from or $h < $to);
+};
 $only_meet = getenv('meet_id') ?: null;
 $only_term = getenv('term') ? intval(getenv('term')) : null;
 $state_dir = __DIR__ . '/speech-state';
@@ -167,6 +177,14 @@ foreach ($targets as $lcidc_id => $target) {
             $skipped ++;
             continue;
         }
+    }
+    if (!$dry and !$in_window()) {
+        Elastic::dbBulkCommit();
+        error_log(sprintf('%s 不在執行時段 %d-%d，已處理 %d 份，拿著鎖等到時段開始', date('H:i:s'), $run_window[0], $run_window[1], $done));
+        while (!$in_window()) {
+            sleep(60);
+        }
+        error_log(date('H:i:s') . ' 時段開始，繼續');
     }
 
     $meet = $target['meets'][$meet_ids[0]];
