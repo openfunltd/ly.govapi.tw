@@ -11,6 +11,8 @@
  *   force=1 php import-speech.php               # 不看狀態檔，全部重做
  *   dry=1 php import-speech.php                 # 只解析、印統計，不寫 ES、不寫狀態檔
  *   limit=200 php import-speech.php             # 最多處理 N 份文件（背景分批回填用）
+ *   pause_every=300 pause_sec=180 php import-speech.php   # 全面重匯用：每處理 N 份停一下（停的時候仍拿著鎖，cron 那輪會跳過）
+ *   quiet_hours=0,3,6 ...                       # 這些整點的 :00–:30 不跑（避開 3hr cron 的爬蟲），配合 pause_every 使用
  */
 include(__DIR__ . '/../../init.inc.php');
 include(__DIR__ . '/../../imports/Importer.php');
@@ -19,6 +21,9 @@ putenv('https_proxy'); // 只打 ES 和本機／lydata 檔案
 $dry = (bool)getenv('dry');
 $force = (bool)getenv('force');
 $limit = intval(getenv('limit')) ?: PHP_INT_MAX;
+$pause_every = intval(getenv('pause_every'));
+$pause_sec = intval(getenv('pause_sec')) ?: 180;
+$quiet_hours = array_map('intval', array_filter(explode(',', (string)getenv('quiet_hours')), 'strlen'));
 $only_meet = getenv('meet_id') ?: null;
 $only_term = getenv('term') ? intval(getenv('term')) : null;
 $state_dir = __DIR__ . '/speech-state';
@@ -234,6 +239,13 @@ foreach ($targets as $lcidc_id => $target) {
     }
     $docs_total += count($docs);
     $done ++;
+    if ($pause_every and $done % $pause_every == 0) {
+        error_log(sprintf('%s 已處理 %d 份，停 %d 秒', date('H:i:s'), $done, $pause_sec));
+        sleep($pause_sec);
+        while (in_array(intval(date('G')), $quiet_hours) and intval(date('i')) < 30) {
+            sleep(60);
+        }
+    }
 }
 if (!$dry) {
     Elastic::dbBulkCommit();
