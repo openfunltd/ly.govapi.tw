@@ -1652,6 +1652,313 @@ def split_votes(sessions):
     return n
 
 
+
+# ───────────────────── 議事日程、抽出動議拉成獨立單元（2026-12-09 Ronny） ─────────────────────
+# 討論事項的 _paras 是整份文件，開會到「進行報告事項」之間的程序（出席人數、協商結論、議事日程草案的黨團提議表決）
+# 和「在進行討論事項之前，先處理變更議程（抽出動議）之提議」原本都被收成討論事項底下的「（程序／表決）」
+# 「開場／未宣告案次的部分」段，網站上討論事項不是從第一案開始。抽樣 15 場（第 9–11 屆）兩種情況都普遍。
+
+R_REPORT_GO = re.compile(r'進行報告事項')
+R_MOTION_TEXT = re.compile(r'抽出|變更議程')
+R_PARTY = re.compile(r'((?:[^\s，、。：:（()）]{1,12}?黨團)(?:[、及與和](?:[^\s，、。：:（()）]{1,12}?黨團))*)')
+R_MOTION_HEAD = re.compile(r'^\s*((?:[^\s，、。：:]{1,12}?黨團)(?:[、及與和](?:[^\s，、。：:]{1,12}?黨團))*)(?:之)?(?:提案|提議)[：:]?\s*$')
+R_MOTION_READ = re.compile(r'宣讀[^。]{0,12}(?:提議|提案)|(?:處理|針對|進行)[^。]{0,24}黨團[^。]{0,12}(?:提議|提案)')
+R_CONSENSUS = re.compile(r'協商結論')
+R_DECIDED = re.compile(r'(?:照案|本案|提議)(?:不)?通過|不予通過|通過。?$')
+R_VOTE_GO = re.compile(r'按鈴|表決卡|（進行表決）|交付表決|^(?:報告院會，)?(?:現在|我們)[^。]{0,40}進行表決')
+R_AGENDA_DONE = re.compile(r'議事日程確定')
+R_QA_GO = re.compile(r'進行質詢事項')
+R_MOTION_GO = re.compile(r'進行討論事項之前|先處理[^。]{0,24}(?:變更議程|抽出)')
+R_CASE_NAME = re.compile(r'^第[一二三四五六七八九十百\d]+案')
+R_PRE_NAME = re.compile(r'^(?:（程序／表決）|開場／未宣告案次的部分)')
+
+
+def _vote_tail(name):
+    """「表決：…｜出席107／贊成51／反對56，不通過」→「不通過」（票數在 vote 欄位，段名只留結果，目錄才不會太擠）"""
+    t = name.split("｜", 1)[1] if "｜" in name else ""
+    t = t.rsplit("，", 1)[-1] if "，" in t else ("" if "出席" in t else t)
+    return t.replace("本案", "").strip()
+
+
+def _decided(ps):
+    """主席宣告的結果：照案通過／不通過／通過；找不到回傳空字串"""
+    for p in reversed(ps):
+        if p["kind"] == "say" and p["speaker"] == "主席":
+            t = p["text"]
+            if re.search(r'不通過|不予通過', t):
+                return "不通過"
+            if "照案通過" in t:
+                return "照案通過"
+            if re.search(r'無異議|沒有異議', t) and "通過" in t:
+                return "通過"
+    return ""
+
+
+def _with_result(name, ps):
+    r = _decided(ps)
+    return f"{name}，{r}" if r else name
+
+
+def _party(s):
+    """「台灣民眾黨黨團、國民黨黨團」→「台灣民眾黨、國民黨提案」"""
+    return s.replace("黨團", "") + "提案"
+
+
+# 跟 GazetteSpeechParser::CHAIR_DONE／CHAIR_NEXT 同一套規則：主席「宣告結果」後接「開始新動作」，發言索引在這裡拆成兩則
+R_CHAIR_DONE = re.compile(r'(通過|無異議|沒有異議|處理完畢|宣讀完畢|列入紀錄|列入公報紀錄|照案處理)[^，。：:？]{0,6}[。！]?$')
+R_CHAIR_NEXT = re.compile(r'^(報告院會[，,]\s*)?(?!現在作以下|我們(?:就)?作以下)(現在|我們|接著|繼續|再來|下面|進行|先處理|在進行|請議事人員|請宣讀|請秘書長)')
+
+
+def _chair_split_at(prev, cur):
+    return prev["kind"] == "say" and cur["kind"] == "say" and prev["speaker"] == "主席" and cur["speaker"] == "主席" \
+        and bool(R_CHAIR_DONE.search(prev["text"].strip())) and bool(R_CHAIR_NEXT.match(cur["text"].strip()))
+
+
+def _new_session(name, kind, paras, pieces):
+    """pieces：[(段名, [段落], 原 section 或 None)] → 新 session（section 的 start／end 指回新的 _paras）"""
+    ss = mk_session(name, [], paras, kind, [])
+    pos = {(p.get("lcidc"), p["i"]): k for k, p in enumerate(paras)}
+    secs = []
+    for nm, ps, orig in pieces:
+        ks = sorted(pos[(p.get("lcidc"), p["i"])] for p in ps if (p.get("lcidc"), p["i"]) in pos)
+        if not ks:
+            continue
+        sec = dict(orig or {}, name=nm, start=ks[0], end=ks[-1])
+        sec.pop("filler", None)
+        secs.append(sec)
+    # 發言索引一則發言（同一個 block）可能含好幾段，例如「本案照案通過。／現在處理第二案」；
+    # 切點落在同一則發言中間時往後移到下一則開頭，讓結果留在自己那一案（否則這則發言兩段都有，網站顯示在後一段）
+    for q in range(1, len(secs)):
+        a0, b0 = secs[q - 1], secs[q]
+        key = lambda k: (paras[k].get("lcidc"), paras[k].get("block"))
+        while b0["start"] <= b0["end"] and b0["start"] > 0 and key(b0["start"]) == key(b0["start"] - 1) \
+                and not _chair_split_at(paras[b0["start"] - 1], paras[b0["start"]]):
+            b0["start"] += 1
+            a0["end"] = max(a0["end"], b0["start"] - 1)
+    secs = [sec for sec in secs if sec["start"] <= sec["end"]]
+    ss["sections"] = secs
+    annotate_sections(ss, paras)
+    return ss
+
+
+def _group_pieces(items, vote_name, lead_name):
+    """items：依順序的 (段落 list, 原 section)。表決 section 用 vote_name(sec) 改名；第一個表決之前的部分，
+    從「按鈴／進行表決」之前最後一句「宣讀／處理○○黨團提議」起算進第一個表決（那是要表決的提議內容），
+    再之前的留成 lead_name(段落) 段（回傳 None 就整段併進第一個表決）；表決之間、最後一個表決之後的零碎程序併進前一個表決。"""
+    out = []          # [段名, 段落, 原 section]
+    pend = []         # 還沒歸位的非表決段落
+    for ps, sec in items:
+        if not sec.get("vote"):
+            pend += ps
+            continue
+        allp = pend + ps
+        if out:
+            # 前一個表決之後的宣布結果、委員聲明，歸前一個表決；從「處理／針對○○黨團提議」或「進行表決」起才是這一個
+            k = next((k for k, p in enumerate(allp) if p["kind"] == "say" and (R_MOTION_READ.search(p["text"]) or R_VOTE_GO.search(p["text"]))), 0)
+            k = min(k, len(pend))
+            out[-1][1] += allp[:k]
+            allp = allp[k:]
+        else:
+            lim = next((k for k, p in enumerate(allp) if p["kind"] == "say" and R_VOTE_GO.search(p["text"])), len(allp))
+            cut = max((k for k, p in enumerate(allp[:lim]) if p["kind"] == "say" and R_MOTION_READ.search(p["text"])), default=0)
+            lead = allp[:cut]
+            nm = lead_name(lead) if lead else None
+            if nm and any(p["kind"] == "say" and p["text"].strip() for p in lead):
+                out.append([nm, lead, None])
+                allp = allp[cut:]
+        out.append([vote_name(sec), allp, sec])
+        pend = []
+    if pend:
+        if out:
+            out[-1][1] += pend
+        elif any(p["kind"] == "say" and p["text"].strip() for p in pend):
+            out.append([lead_name(pend) or "", pend, None])
+    return [(n, ps, sec) for n, ps, sec in out]
+
+
+def _motion_pieces(rng, items, label):
+    """抽出動議／變更議程區塊 → pieces。有表決：一個表決一段；沒有表決：照「○○黨團提案：」切，一個動議一段。"""
+    def mname(sec):
+        what = sec.get("vote_what") or ""
+        m = R_PARTY.search(what)
+        t = _vote_tail(sec["name"])
+        if not m:
+            return label + (f"，{t}" if t else "")
+        n0 = re.search(r'[（(](\d+)[）)]', what)
+        return f"{label}－{_party(m.group(1))}" + (f"({n0.group(1)})" if n0 else "") + (f"，{t}" if t else "")
+
+    if any(sec.get("vote") for _, sec in items):
+        return _group_pieces(items, mname, lambda _ps: None)
+    # 每個動議都有一段「案由：」；一段從上一案處理完（「…通過」）之後起，黨團名從案由（「本院○○黨團…」）或前面的「○○黨團提案：」取
+    heads = [k for k, p in enumerate(rng) if re.match(r'^\s*案由[：:]', p["text"])]
+    if not heads:
+        pts = []
+        for p in rng:
+            m = R_MOTION_HEAD.match(p["text"])
+            if m and m.group(1) not in pts:
+                pts.append(m.group(1))
+        return [(_with_result(f"{label}－{_party('、'.join(pts))}" if pts else label, rng), rng, None)]
+    starts, prev = [], -1
+    for k in heads:
+        j = k
+        while j - 1 > prev and not (rng[j - 1]["kind"] == "say" and R_DECIDED.search(rng[j - 1]["text"])):
+            j -= 1
+        starts.append(j)
+        prev = k
+    starts[0] = 0
+    parts, last = [], None
+    for q, (st, hk) in enumerate(zip(starts, heads)):
+        en = starts[q + 1] if q + 1 < len(starts) else len(rng)
+        hd = next((R_MOTION_HEAD.match(p["text"]).group(1) for p in rng[st:hk] if R_MOTION_HEAD.match(p["text"])), None)
+        m = R_PARTY.search(rng[hk]["text"])
+        pt = hd or (re.sub(r'^.*?本院', '', m.group(1)) if m else None) or last or ""
+        last = pt
+        parts.append((pt, rng[st:en]))
+    tot = {}
+    for pt, _ in parts:
+        tot[pt] = tot.get(pt, 0) + 1
+    seen, out = {}, []
+    for pt, pr in parts:
+        seen[pt] = seen.get(pt, 0) + 1
+        out.append((_with_result(f"{label}－{_party(pt)}" + (f"({seen[pt]})" if tot[pt] > 1 else "") if pt else label, pr), pr, None))
+    return out
+
+
+def agenda_sessions(sessions):
+    """A. 開會到「進行報告事項」之間 → 「議事日程」（有表決）／「開會」單元，放在報告事項前面；
+          表決段名「表決提議－○○提案，不通過」，其餘程序併成「開會」（有協商結論時「開會、協商結論」）。
+       B. 討論事項的「開場／未宣告案次的部分」：有抽出／變更議程 → 「抽出動議」（或「變更議程」）單元，放在討論事項前面，
+          一個動議一段「抽出動議－○○黨團(n)」；只是交接句（口說 3 段以下、沒有附件）→ 併進第一案；其他（質詢事項誤收等）不動。
+    回傳 (A 移出的段數, B 移出的段數, B 併進第一案的段數)。"""
+    moved_a = moved_b = merged = 0
+    # ---------- A ----------
+    key = None
+    for rx, incl in ((R_AGENDA_DONE, 1), (R_REPORT_GO, 0)):
+        for x in sessions:
+            if x["kind"] not in ("報告事項", "討論事項"):
+                continue
+            for p in x.get("_paras") or []:
+                if p["kind"] == "say" and p["speaker"] == "主席" and rx.search(p["text"]):
+                    k = (p.get("lcidc"), p["i"] + incl)
+                    if key is None or (k[0] == key[0] and k[1] < key[1]):
+                        key = k
+                    break
+        if key:
+            break
+    if key:
+        before = lambda p: p.get("lcidc") == key[0] and p["i"] < key[1]
+        items, pool = [], {}
+        for x in sessions:
+            ps = x.get("_paras") or []
+            if not ps or x["kind"] == "unread":
+                continue
+            secs = x.get("sections") or []
+            if not secs:
+                if x["kind"] == "報告事項":
+                    pre = [p for p in ps if before(p)]
+                    if pre:
+                        for p in pre:
+                            pool[(p.get("lcidc"), p["i"])] = p
+                        items.append((pre, {}))
+                        x["_paras"] = [p for p in ps if not before(p)]
+                continue
+            new = []
+            for sec in secs:
+                a, b = sec.get("start", 0), sec.get("end", -1)
+                rng = ps[a:b + 1]
+                pre = [p for p in rng if before(p)]
+                if not pre:
+                    new.append(sec); continue
+                for p in pre:
+                    pool[(p.get("lcidc"), p["i"])] = p
+                items.append((pre, sec))
+                rest = [k for k in range(a, b + 1) if not before(ps[k])]
+                if rest:
+                    new.append(dict(sec, start=rest[0], end=rest[-1]))
+            x["sections"] = new
+        if items:
+            items.sort(key=lambda it: (it[0][0]["i"], 0 if it[1] else 1))
+            paras = sorted(pool.values(), key=lambda p: p["i"])
+            has_vote = any(sec.get("vote") for _, sec in items)
+
+            def vname(sec):
+                what = sec.get("vote_what") or ""
+                m = R_PARTY.search(what)
+                if not m:
+                    return sec["name"]
+                q = "（討論事項）" if "討論事項" in what and "報告事項" not in what else ""
+                t = _vote_tail(sec["name"])
+                return f"表決提議－{_party(m.group(1))}{q}" + (f"，{t}" if t else "")
+
+            lead = lambda ps: "開會、協商結論" if any(R_CONSENSUS.search(p["text"]) for p in ps) else "開會"
+            pieces = _group_pieces(items, vname, lead)
+            ss = _new_session("議事日程" if has_vote else "開會", "議事日程" if has_vote else "開會", paras, pieces)
+            ss["order_hint"] = "agenda"
+            at = next((n for n, x in enumerate(sessions) if x["kind"] == "報告事項"), None)
+            if at is None:
+                at = next((n for n, x in enumerate(sessions) if x["kind"] == "討論事項"), len(sessions))
+            sessions.insert(at, ss)
+            moved_a = len(paras)
+    # ---------- B ----------
+    # 討論事項第一案之前連續的「（程序／表決）」「開場／未宣告案次的部分」段：
+    #   「進行質詢事項」起 → 「質詢事項」單元；「在進行討論事項之前，先處理變更議程／抽出」起 → 「抽出動議」（或「變更議程」）單元；
+    #   兩者之前的零碎程序（休息、交接句）併進後面的單元；都沒有時，跟第一案相連就併進第一案。
+    for x in [x for x in sessions if x["kind"] == "討論事項"]:
+        ps, secs = x.get("_paras") or [], x.get("sections") or []
+        fc = next((n for n, sec in enumerate(secs) if R_CASE_NAME.match(sec.get("name", ""))), None)
+        if fc is None:
+            continue
+        n0 = fc
+        while n0 - 1 >= 0 and R_PRE_NAME.match(secs[n0 - 1].get("name", "")) and secs[n0 - 1].get("start", 0) < secs[fc].get("start", 0):
+            n0 -= 1
+        idx = list(range(n0, fc))
+        if not idx:
+            continue
+        rng = [p for n in idx for p in ps[secs[n]["start"]:secs[n]["end"] + 1]]
+        chair = lambda p: p["kind"] == "say" and p["speaker"] == "主席"
+        kq = next((k for k, p in enumerate(rng) if chair(p) and R_QA_GO.search(p["text"])), None)
+        km = next((k for k, p in enumerate(rng) if chair(p) and R_MOTION_GO.search(p["text"])), None)
+        if km is None:
+            km = next((k for k, p in enumerate(rng) if chair(p) and R_MOTION_TEXT.search(p["text"])), None)
+        if kq is not None and km is not None and km < kq:
+            kq = None
+        cut = min([k for k in (kq, km) if k is not None], default=len(rng))
+        pre = rng[:cut]
+        new = []
+        if kq is not None:
+            qa = pre + rng[kq:km if km is not None else len(rng)]
+            pre = []
+            ss = _new_session("質詢事項", "質詢事項", qa, [("質詢事項", qa, None)])
+            new.append(ss)
+        if km is not None:
+            mo = rng[km:]
+            moset = {(p.get("lcidc"), p["i"]) for p in mo}
+            items = [(pre, {})] if pre else []
+            for n in idx:
+                pn = [p for p in ps[secs[n]["start"]:secs[n]["end"] + 1] if (p.get("lcidc"), p["i"]) in moset]
+                if pn:
+                    items.append((pn, secs[n]))
+            mo = pre + mo
+            pre = []
+            text = "\n".join(p["text"] for p in mo)
+            label = "抽出動議" if "抽出" in text else "變更議程"
+            ss = _new_session(label, label, mo, _motion_pieces(mo, items, label))
+            new.append(ss)
+            moved_b += len(mo)
+        if new:
+            x["sections"] = [sec for n, sec in enumerate(secs) if n not in idx]
+            at = sessions.index(x)
+            for ss in reversed(new):
+                ss["order_hint"] = "motion"
+                sessions.insert(at, ss)
+        elif secs[idx[-1]]["end"] + 1 == secs[fc]["start"] and all(p["kind"] == "say" for p in pre) \
+                and sum(1 for p in pre if p["text"].strip()) <= 5:
+            secs[fc]["start"] = secs[idx[0]]["start"]
+            x["sections"] = [sec for n, sec in enumerate(secs) if n not in idx]
+            annotate_sections({"sections": [secs[fc]]}, ps)
+            merged += len(pre)
+    return moved_a, moved_b, merged
+
 def segment_coarse(meet_id, keep_paras=False):
     m = load(meet_id)
     if not m:
@@ -1918,6 +2225,10 @@ def segment_coarse(meet_id, keep_paras=False):
     nv = split_votes(sessions)
     if nv:
         notes.append(f"【表決】{nv} 次表決各自拉成一段（主席宣讀表決結果往前到「進行表決」為止，表決結果名單一併收進去）")
+    ma, mb, mm = agenda_sessions(sessions)
+    if ma or mb or mm:
+        notes.append(f"【議事日程／抽出動議】開會到報告事項前 {ma} 段拉成「議事日程／開會」單元；討論事項前的變更議程 {mb} 段拉成獨立單元；"
+                     f"{mm} 段交接句併進第一案")
     still = unplaced_keys(sessions)
     left = len({(p.get("lcidc"), p["i"]) for x in sessions for p in (x.get("_paras") or [])
                 if (p.get("lcidc"), p["i"]) in still and is_speech(p)})
