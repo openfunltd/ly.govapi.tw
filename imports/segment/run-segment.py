@@ -26,8 +26,9 @@ SUPPORTED = ("院會", "委員會", "聯席會議", "公聽會", "臨時會院�
 
 
 def speech_docs_by_meet():
-    """{meet_id: {lcidc: md5}}，從 speech-state 讀。"""
+    """({meet_id: {lcidc: md5}}, {meet_id: 最近一次匯入時間})，從 speech-state 讀。"""
     out = {}
+    imported = {}
     for f in glob.glob(os.path.join(SPEECH_STATE, "*.json")):
         try:
             st = json.load(open(f, encoding="utf-8"))
@@ -36,7 +37,16 @@ def speech_docs_by_meet():
         lcidc = os.path.basename(f)[:-5]
         for m in st.get("meets") or []:
             out.setdefault(m, {})[lcidc] = st.get("md5")
-    return out
+            if st.get("imported_at") and st["imported_at"] > imported.get(m, ""):
+                imported[m] = st["imported_at"]
+    return out, imported
+
+
+def _ts(s):
+    try:
+        return datetime.datetime.fromisoformat(s).timestamp()
+    except (TypeError, ValueError):
+        return 0
 
 
 def load_state(meet_id):
@@ -53,13 +63,16 @@ def save_state(meet_id, state):
         json.dump(state, f, ensure_ascii=False)
 
 
-def needs_run(meet_id, docs, state):
+def needs_run(meet_id, docs, state, imported_at=None):
     if not state:
         return "新會議"
     if state.get("version") != SM.VERSION:
         return f"版本 {state.get('version')} → {SM.VERSION}"
     if state.get("docs") != docs:
         return "公報文件有更新"
+    # 公報檔沒變但發言索引重匯過（GazetteSpeechParser 改版）：發言的順序可能變了，段的 發言起／迄 要重對
+    if imported_at and _ts(imported_at) > _ts(state.get("at")):
+        return "發言索引重匯過"
     return None
 
 
@@ -67,7 +80,7 @@ def main():
     limit = int(os.environ.get("limit") or 30)
     only = os.environ.get("only_meet")
     dry = bool(os.environ.get("dry"))
-    by_meet = speech_docs_by_meet()
+    by_meet, imported = speech_docs_by_meet()
     todo = []
     for meet_id, docs in sorted(by_meet.items()):
         if only and meet_id != only:
@@ -76,7 +89,7 @@ def main():
             continue      # 黨團協商走 ppg 附件 PDF，切分器還沒接（見 README）
         if not meet_id.startswith(SUPPORTED):
             continue
-        why = "指定" if only else needs_run(meet_id, docs, load_state(meet_id))
+        why = "指定" if only else needs_run(meet_id, docs, load_state(meet_id), imported.get(meet_id))
         if why:
             todo.append((meet_id, docs, why))
     print(f"要重跑 {len(todo)} 場（這一輪最多 {limit}）")
