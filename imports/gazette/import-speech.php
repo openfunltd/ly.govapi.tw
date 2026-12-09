@@ -19,6 +19,7 @@
 include(__DIR__ . '/../../init.inc.php');
 include(__DIR__ . '/../../imports/Importer.php');
 include(__DIR__ . '/GazettePageLocator.php');
+include(__DIR__ . '/GazetteSpeechTime.php');
 putenv('https_proxy'); // 只打 ES 和本機／lydata 檔案
 
 $dry = (bool)getenv('dry');
@@ -174,12 +175,15 @@ foreach ($targets as $lcidc_id => $target) {
     }
     $md5 = md5($html);
     $state_file = "{$state_dir}/{$lcidc_id}.json";
+    // align-speech-time.py 用 AI 逐字稿對出的發言時間：結果有變也要重匯
+    $align = GazetteSpeechTime::load($lcidc_id);
+    $align_fp = GazetteSpeechTime::fingerprint($align);
     $meet_ids = array_keys($target['meets']);
     sort($meet_ids);
     if (!$force and file_exists($state_file)) {
         $state = json_decode(file_get_contents($state_file), true);
         if (($state['md5'] ?? '') === $md5 and ($state['version'] ?? 0) === GazetteSpeechParser::VERSION
-            and ($state['meets'] ?? []) === $meet_ids) {
+            and ($state['meets'] ?? []) === $meet_ids and ($state['align'] ?? '') === $align_fp) {
             $skipped ++;
             continue;
         }
@@ -240,6 +244,7 @@ foreach ($targets as $lcidc_id => $target) {
     }
     // 每則的公報印刷頁碼、章節 PDF 頁次（需要整冊 gazette-txt；黨團協商、PDF 轉的文件沒有）
     $pstat = (empty($target['reflow']) and $meta['gazette_id']) ? GazettePageLocator::locate($docs, $meta['gazette_id'], $meta['page_start']) : null;
+    $tstat = GazetteSpeechTime::apply($docs, $align, $fulls);
     if ($pstat) {
         $page_total['hit'] += $pstat['hit'];
         $page_total['fill'] += $pstat['fill'];
@@ -252,7 +257,7 @@ foreach ($targets as $lcidc_id => $target) {
 
     if ($dry) {
         printf("%s %s %s %s: %d blocks, %d turns (%d with clip), kinds=%s, time=%s, clips=%d fulls=%d, pages=%s\n", $lcidc_id, implode(',', $meet_ids), $info['date'], $info['chair'],
-            $info['blocks'], $info['turns'], $info['turns_with_clip'], json_encode($info['kinds'], JSON_UNESCAPED_UNICODE), json_encode($info['time']), count($clips), count($fulls), json_encode($pstat));
+            $info['blocks'], $info['turns'], $info['turns_with_clip'], json_encode($info['kinds'], JSON_UNESCAPED_UNICODE), json_encode($info['time']) . ($align ? ' ai=' . json_encode($tstat) : ''), count($clips), count($fulls), json_encode($pstat));
         if (getenv('dump_json')) {
             // 測試用：把這份文件解析出的發言整批輸出成 JSON lines（寫到 dump_json 指定的檔案）
             foreach ($docs as $d) file_put_contents(getenv('dump_json'), json_encode($d, JSON_UNESCAPED_UNICODE) . "\n", FILE_APPEND);
@@ -278,7 +283,7 @@ foreach ($targets as $lcidc_id => $target) {
             if (file_exists($state_file)) unlink($state_file);
             continue;
         }
-        file_put_contents($state_file, json_encode(['md5' => $md5, 'version' => GazetteSpeechParser::VERSION, 'meets' => $meet_ids, 'blocks' => count($docs), 'imported_at' => $now]));
+        file_put_contents($state_file, json_encode(['md5' => $md5, 'version' => GazetteSpeechParser::VERSION, 'meets' => $meet_ids, 'align' => $align_fp, 'blocks' => count($docs), 'imported_at' => $now]));
     }
     $docs_total += count($docs);
     $done ++;

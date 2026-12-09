@@ -14,6 +14,7 @@ imports/gazette/txtfile
 imports/gazette/gazette-agenda-data
 imports/gazette/gazette-data
 imports/gazette/speech-state
+imports/gazette/speech-time-align
 imports/gazette/gazette-html
 imports/gazette/gazette-pdf
 imports/gazette/gazette-txt
