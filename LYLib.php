@@ -981,6 +981,38 @@ class LYLib
         }
     }
 
+    /**
+     * 公報圖片的縮圖：放在平行的 agenda-pic-thumb/{原檔名去副檔名}.jpg（agenda-pic 單層目錄已經二十幾萬個檔，不放在原圖旁邊），
+     * 寬 300px（比 300 窄的不放大）。分隔線、小圖示（寬或高不到 100px）不做；已經有的不重做。回傳縮圖路徑，沒做回 null
+     */
+    public static function picThumbPath($src)
+    {
+        return realpath(dirname($src)) . '-thumb/' . preg_replace('#\.[^.]*$#', '', basename($src)) . '.jpg';
+    }
+
+    public static function makePicThumb($src)
+    {
+        $thumb = self::picThumbPath($src);
+        if (file_exists($thumb)) {
+            return $thumb;
+        }
+        $size = @getimagesize($src);
+        if (!$size or $size[0] < 100 or $size[1] < 100) {
+            return null;
+        }
+        $tmp = $thumb . '.tmp.jpg';
+        $cmd = sprintf('convert %s -auto-orient -background white -flatten -thumbnail %s -strip -quality 75 %s 2>&1',
+            escapeshellarg($src . '[0]'), escapeshellarg('300x>'), escapeshellarg($tmp));
+        exec($cmd, $out, $ret);
+        if ($ret or !file_exists($tmp)) {
+            @unlink($tmp);
+            error_log("縮圖失敗 {$src}: " . implode(' ', $out));
+            return null;
+        }
+        rename($tmp, $thumb);
+        return $thumb;
+    }
+
     public static function parseDoc($file, $dir)
     {
         error_log("parse doc $file");
@@ -1037,6 +1069,7 @@ class LYLib
             $target = "{$dir}/agenda-pic/{$basename}-{$hash}.{$type}";
             error_log("write $target");
             file_put_contents($target, $img);
+            self::makePicThumb($target);
 
             $s = "<img {$attr}src=\"pic://{$basename}-{$hash}.{$type}\"";
             error_log($s);
