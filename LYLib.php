@@ -999,7 +999,10 @@ class LYLib
             throw new Exception("unoserver curl 失敗 (exit $ret): {$file}");
         }
         $content = file_get_contents('tmp.html');
-        if (strlen($content) < 100 || strpos($content, 'Failed to convert') !== false) {
+        // unoserver 忙的時候會回 nginx 的 504 頁、或轉出只有一個空段落的 HTML；存下來以後就不會再轉，所以當失敗
+        $body_text = preg_match('#<body[^>]*>(.*)</body>#s', $content, $bm) ? trim(html_entity_decode(strip_tags($bm[1]), ENT_QUOTES, 'UTF-8')) : '';
+        if (strlen($content) < 100 || strpos($content, 'Failed to convert') !== false
+            || strpos($content, 'LibreOffice') === false || ($body_text === '' and strpos($content, '<img') === false)) {
             @unlink('tmp.html');
             throw new Exception("unoserver 轉換失敗: {$file}: " . substr($content, 0, 200));
         }
