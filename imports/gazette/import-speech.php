@@ -14,6 +14,7 @@
  *   limit=200 php import-speech.php             # 最多處理 N 份文件（背景分批回填用）
  *   pause_every=300 pause_sec=180 php import-speech.php   # 全面重匯用：每處理 N 份停一下（停的時候仍拿著鎖，cron 那輪會跳過）
  *   quiet_hours=0,3,6 ...                       # 這些整點的 :00–:30 不跑（避開 3hr cron 的爬蟲），配合 pause_every 使用
+ *   upgrade_all=1 ...                           # parser 第 7 版預設只重做民國 115（2026）以後的文件，這個打開才連舊的一起重做
  *   run_window=22-8 ...                         # 只在 22:00–07:59 處理；時段外拿著鎖睡到時段開始（cron 那輪會跳過），隔夜接著跑
  */
 include(__DIR__ . '/../../init.inc.php');
@@ -77,6 +78,22 @@ if (!$dry) {
         'pdf_file' => ['type' => 'keyword'], 'pdf_page' => ['type' => 'integer'], 'block_part' => ['type' => 'integer'],
         'speaker_org' => ['type' => 'keyword'],
         'images' => ['properties' => ['url' => ['type' => 'keyword'], 'thumb' => ['type' => 'keyword'], 'width' => ['type' => 'integer'], 'height' => ['type' => 'integer']]],
+        'vote_id' => ['type' => 'keyword'],
+        'proposals' => ['properties' => [
+            'title' => ['type' => 'keyword'], 'subtitle' => ['type' => 'keyword'], 'reason' => ['type' => 'text'], 'other_text' => ['type' => 'text'],
+            'caucus' => ['type' => 'keyword'], 'proposers' => ['type' => 'keyword'], 'cosigners' => ['type' => 'keyword'],
+            'proposers_raw' => ['type' => 'keyword', 'index' => false], 'cosigners_raw' => ['type' => 'keyword', 'index' => false],
+            'line_start' => ['type' => 'integer'], 'line_end' => ['type' => 'integer'],
+        ]],
+        'agenda_items' => ['properties' => [
+            'number' => ['type' => 'integer'], 'text' => ['type' => 'text'], 'opinion' => ['type' => 'text'],
+            'bill_no' => ['type' => 'keyword'], 'bill_type' => ['type' => 'keyword'],
+            'line_start' => ['type' => 'integer'], 'line_end' => ['type' => 'integer'],
+        ]],
+        'consensus' => ['properties' => [
+            'title' => ['type' => 'keyword'], 'items' => ['type' => 'text'], 'representatives' => ['type' => 'keyword'],
+            'line_start' => ['type' => 'integer'], 'line_end' => ['type' => 'integer'],
+        ]],
     ]]));
 }
 
@@ -172,9 +189,192 @@ $headers = [];
 $get_header = function ($lcidc_id) use (&$headers, $state_dir) {
     if (!array_key_exists($lcidc_id, $headers)) {
         $st = @json_decode(@file_get_contents("{$state_dir}/{$lcidc_id}.json"), true);
-        $headers[$lcidc_id] = ($st and ($st['version'] ?? 0) === GazetteSpeechParser::VERSION) ? ['header' => $st['header'] ?? null, 'date' => $st['date'] ?? null] : null;
+        $headers[$lcidc_id] = ($st and ($st['version'] ?? 0) >= 6 and isset($st['header'])) ? ['header' => $st['header'] ?? null, 'date' => $st['date'] ?? null] : null;
     }
     return $headers[$lcidc_id];
+};
+// 某天在任的立委（legislator index 的到職日、離職日），表決的「未投票」用
+$serving_cache = [];
+$serving_on = function ($term, $date) use (&$serving_cache) {
+    if (!$term or !$date) return null;
+    if (!isset($serving_cache[$term])) {
+        $serving_cache[$term] = [];
+        $r = Elastic::dbQuery('/{prefix}legislator/_search', 'POST', json_encode(['size' => 500, 'query' => ['term' => ['term' => intval($term)]],
+            '_source' => ['name', 'onboardDate', 'leaveDate']]));
+        foreach ($r->hits->hits as $h) {
+            $serving_cache[$term][] = [trim($h->_source->name), trim($h->_source->onboardDate ?? ''), trim($h->_source->leaveDate ?? '')];
+        }
+    }
+    $d = str_replace('-', '/', substr($date, 0, 10));
+    $out = [];
+    foreach ($serving_cache[$term] as [$name, $on, $off]) {
+        if ($on !== '' and $on > $d) continue;
+        if ($off !== '' and $off <= $d) continue;
+        $out[] = $name;
+    }
+    return $out ?: null;
+};
+
+/**
+ * 宣讀表決的發言連到 gazette_vote（vote_id = {文件編號}_{段落行號}，跟 parse-vote.php 的 _id 一樣），
+ * 並把三樣只有對著逐字稿才知道的東西寫回 gazette_vote：
+ *   宣布結果：前後三則內主席宣布的那句（「贊成者少數，民進黨黨團提議不通過」），有報贊成人數的要對得上
+ *   相關提案：同一段前面拆出的提案，標題開頭的「XX黨團」出現在表決議題裡的
+ *   未投票：當天在任、但不在贊成／反對／棄權名單上的委員（未出席、出席未投票、擔任主席）
+ */
+$link_votes = function (array &$docs, $lcidc_id, $term, $date) use ($serving_on, $dry) {
+    $has = false;
+    foreach ($docs as $d) if ($d['kind'] === '宣讀表決') { $has = true; break; }
+    if (!$has) return [0, 0];
+    $r = Elastic::dbQuery('/{prefix}gazette_vote/_search', 'POST', json_encode(['size' => 200, 'query' => ['term' => ['lcidc_doc_id.keyword' => $lcidc_id]]]));
+    $votes = [];
+    foreach ($r->hits->hits as $h) $votes[$h->_id] = $h->_source;
+    $linked = 0;
+    $updates = [];
+    foreach ($docs as $i => &$d) {
+        if ($d['kind'] !== '宣讀表決') continue;
+        $vid = $lcidc_id . '_' . $d['block_line'];
+        if (!isset($votes[$vid])) continue;
+        $v = $votes[$vid];
+        $d['vote_id'] = $vid;
+        $linked ++;
+        $ann = null;
+        foreach ([-1, 1, -2, 2, -3, 3] as $off) {
+            $o = $docs[$i + $off] ?? null;
+            if (!$o or $o['kind'] === '宣讀表決') continue;
+            if (preg_match('#表決結果[：:][^。]*?[，,]\s*(贊成者[^，,。]*[，,][^。]*?(?:通過|否決))#u', $o['text'], $m)) {
+                if (preg_match('#贊成(\d+)位#u', $m[0], $y) and intval($y[1]) !== intval($v->表決結果->贊成人數 ?? -1)) continue;
+                $ann = $m[1];
+                break;
+            }
+        }
+        $topic = preg_replace('#[\s　]+#u', '', (string)($v->表決議題 ?? ''));
+        $rel = [];
+        for ($j = $i - 1; $j >= 0; $j--) {
+            if ($docs[$j]['section'] !== $d['section']) break;
+            foreach ($docs[$j]['proposals'] ?? [] as $pi => $p) {
+                if (!preg_match('#^(.+?黨團)#u', (string)$p['title'], $m)) continue;
+                $pos = mb_strpos($topic, $m[1]);
+                if ($pos === false or isset($rel[$m[1]])) continue;
+                $rel[$m[1]] = ['發言編號' => $docs[$j]['id'], '案序' => $pi + 1, 'pos' => $pos];
+            }
+        }
+        uasort($rel, fn($a, $b) => $a['pos'] - $b['pos']);
+        $rel = array_values(array_map(fn($x) => ['發言編號' => $x['發言編號'], '案序' => $x['案序']], $rel));
+        $serving = $serving_on($term, $date);
+        $voted = array_flip(array_merge((array)($v->贊成 ?? []), (array)($v->反對 ?? []), (array)($v->棄權 ?? [])));
+        $updates[$vid] = [
+            '發言編號' => $d['id'],
+            '宣布結果' => $ann,
+            '相關提案' => $rel,
+            '未投票' => is_null($serving) ? null : array_values(array_filter($serving, fn($n) => !isset($voted[$n]))),
+        ];
+    }
+    unset($d);
+    if (!$dry) {
+        foreach ($updates as $vid => $u) Elastic::dbBulkInsert('gazette_vote', $vid, $u);
+        Elastic::dbBulkCommit('gazette_vote');
+    }
+    return [$linked, count($votes)];
+};
+// 院會報告事項的議程項目對回同場會議的議案（bill index 的 meet_id）：項目文字 =「提案單位／提案委員」＋「擬具」＋議案名稱，或就是議案的案由
+$bill_cache = [];
+// 議事網的案名常夾相容表意字（U+F9xx 的「零」「紐」「量」…），先 NFKC 轉回一般字
+$norm_bill = fn($x) => preg_replace('#[^\x{3400}-\x{4DBF}\x{4E00}-\x{9FFF}0-9A-Za-z「」]#u', '', Normalizer::normalize((string)$x, Normalizer::FORM_KC) ?: (string)$x);
+$link_bills = function (array &$docs, $meet_ids) use (&$bill_cache, $norm_bill) {
+    $has = false;
+    foreach ($docs as $d) if (!empty($d['agenda_items'])) { $has = true; break; }
+    if (!$has) return [0, 0];
+    $bills = [];
+    $ppg = [];
+    foreach ((array)$meet_ids as $mid) {
+        if (!isset($bill_cache[$mid])) {
+            $bill_cache[$mid] = [];
+            $r = Elastic::dbQuery('/{prefix}bill/_search', 'POST', json_encode(['size' => 2000, 'query' => ['term' => ['meet_id.keyword' => $mid]],
+                '_source' => ['billNo', '議案名稱', '提案單位/提案委員', '案由', '議案類別']]));
+            foreach ($r->hits->hits as $h) {
+                $b = $h->_source;
+                $bill_cache[$mid][] = [$b->billNo, $norm_bill($b->{'提案單位/提案委員'} ?? ''), $norm_bill(preg_replace('#^函[，,]#u', '', (string)($b->議案名稱 ?? ''))), $norm_bill($b->案由 ?? ''), $b->議案類別 ?? null];
+            }
+        }
+        $bills = array_merge($bills, $bill_cache[$mid]);
+        // 議事網的院會議程（meet 的 ppg_data[].關係文書.bills）：有序號、議事網目前的案名和 billNo，最準，先用這個
+        if (!isset($bill_cache["ppg:$mid"])) {
+            $bill_cache["ppg:$mid"] = [];
+            $m = Elastic::dbQuery('/{prefix}meet/_doc/' . urlencode($mid), 'GET');
+            foreach ($m->_source->ppg_data ?? [] as $x) {
+                foreach ($x->關係文書->bills ?? [] as $b) {
+                    if (($b->type ?? '') !== '報告事項' or empty($b->billNo)) continue;
+                    if (!preg_match('#^([一二三四五六七八九十百○零]+)、(.*)$#u', trim($b->title ?? ''), $bm)) continue;
+                    $bill_cache["ppg:$mid"][] = [GazetteTranscriptParser::parseNumber($bm[1]), $b->billNo, preg_replace('#等\d+人#u', '', $norm_bill($bm[2]))];
+                }
+            }
+        }
+        $ppg = array_merge($ppg, $bill_cache["ppg:$mid"]);
+    }
+    $type_of = [];
+    foreach ($bills as [$no, , , , $type]) $type_of[$no] = $type;
+    $hit = 0; $total = 0;
+    foreach ($docs as &$d) {
+        foreach ($d['agenda_items'] as &$it) {
+            $total ++;
+            $t = $norm_bill($it['text']);
+            $t0 = preg_replace('#等\d+人#u', '', $t);
+            $found = [];
+            // 1. 議事網議程：序號相同、案名（不看人數）相同（議事網序號有時跟公報不同，所以兩個都要對）
+            foreach ($ppg as [$pn, $no, $title]) {
+                if ($pn === $it['number'] and $title === $t0) $found[$no] = $type_of[$no] ?? null;
+            }
+            if (count($found) > 1) $found = [];
+            // 2. 案由完全相同的都算：行政院一案送多部法律時，議案資料會拆成 …0000、…0001 好幾筆，案由一樣
+            $match = function ($bills) use ($t, $t0) {
+                $by_reason = []; $by_name = []; $by_name0 = [];
+                foreach ($bills as [$no, $who, $name, $reason, $type]) {
+                    if ($reason !== '' and $reason === $t) $by_reason[$no] = $type;
+                    if ($who === '' or $name === '') continue;
+                    if (str_starts_with($t, $who) and str_ends_with($t, $name)) $by_name[$no] = $type;
+                    // 公報和議案資料的連署人數常差幾人（「等18人」／「等23人」）
+                    $w0 = preg_replace('#等\d+人#u', '', $who);
+                    if (str_starts_with($t0, $w0) and str_ends_with($t0, $name)) $by_name0[$no] = $type;
+                }
+                if ($by_reason) return $by_reason;
+                // 用提案人＋議案名稱對的，唯一才算
+                if (count($by_name) === 1) return $by_name;
+                if (!$by_name and count($by_name0) === 1) return $by_name0;
+                return [];
+            };
+            $found += $match($bills);
+            // 3. 同場會議都找不到（議案資料掛在別場會議）：用案名裡的「…」到全部議案找
+            if (!$found and preg_match_all('#「([^」]+)」#u', $it['text'], $qm)) {
+                $key = 'q:' . implode('|', $qm[1]);
+                if (!isset($bill_cache[$key])) {
+                    $should = array_map(fn($q) => ['match_phrase' => ['議案名稱' => $q]], $qm[1]);
+                    $r = Elastic::dbQuery('/{prefix}bill/_search', 'POST', json_encode(['size' => 200, 'query' => ['bool' => ['must' => $should]],
+                        '_source' => ['billNo', '議案名稱', '提案單位/提案委員', '案由', '議案類別']]));
+                    $bill_cache[$key] = [];
+                    foreach ($r->hits->hits ?? [] as $h) {
+                        $b = $h->_source;
+                        $bill_cache[$key][] = [$b->billNo, $norm_bill($b->{'提案單位/提案委員'} ?? ''), $norm_bill(preg_replace('#^函[，,]#u', '', (string)($b->議案名稱 ?? ''))), $norm_bill($b->案由 ?? ''), $b->議案類別 ?? null];
+                    }
+                }
+                // billNo 第 4、5 碼是屆次，只收同一屆的（行政院不同屆送的同名案案由一字不差）
+                $term = preg_match('#-(\d+)-#', (string)(((array)$meet_ids)[0] ?? ''), $tm) ? sprintf('%02d', $tm[1]) : null;
+                $found = $match(array_filter($bill_cache[$key], fn($b) => $term and substr($b[0], 3, 2) === $term));
+            }
+            if ($found) {
+                ksort($found);
+                $it['bill_no'] = array_map('strval', array_keys($found));
+                $it['bill_type'] = array_values($found);
+                $hit ++;
+            } else {
+                $it['bill_no'] = [];
+                $it['bill_type'] = [];
+            }
+        }
+        unset($it);
+    }
+    unset($d);
+    return [$hit, $total];
 };
 $touched_meets = [];
 // 跨場次名單索引（本場名單對不到時用）：所有有 header 的狀態檔
@@ -186,6 +386,8 @@ foreach (glob("{$state_dir}/*.json") as $f) {
 $done = 0; $skipped = 0; $docs_total = 0; $errors = 0; $now = date('c');
 $org_total = [];
 $img_total = ['hit' => 0, 'miss' => 0];
+$vote_total = ['linked' => 0, 'votes' => 0];
+$bill_total = ['hit' => 0, 'items' => 0];
 // 公報內的圖片：tika 版只有 image12.jpg 這種名字，對到 unoserver 版抽出來的 agenda-pic（LYLib::parseDoc），縮圖在 agenda-pic-thumb
 $pic_dir = __DIR__ . '/agenda-pic';
 $pic_url = 'https://lydata.ronny-s3.click/agenda-pic/';
@@ -230,7 +432,12 @@ foreach ($targets as $lcidc_id => $target) {
     sort($meet_ids);
     if (!$force and file_exists($state_file)) {
         $state = json_decode(file_get_contents($state_file), true);
-        if (($state['md5'] ?? '') === $md5 and ($state['version'] ?? 0) === GazetteSpeechParser::VERSION
+        // 第 7 版先只重做 2026 年（民國 115）以後的公報：使用者要邊檢查邊改（2026-12-10）；確定後設 upgrade_all=1 或拿掉這段全部重做
+        $ver_ok = (($state['version'] ?? 0) === GazetteSpeechParser::VERSION)
+            || (!getenv('upgrade_all') and ($state['version'] ?? 0) === 6 and (
+                (preg_match('#^(\d{3})\d{4}_#', $lcidc_id, $ym) and intval($ym[1]) < 115)
+                or (preg_match('#^dangtuan-(\d{4})#', $lcidc_id, $ym) and intval($ym[1]) < 2026)));   // 用 ||：「=」比 or 先算
+        if (($state['md5'] ?? '') === $md5 and $ver_ok
             and ($state['meets'] ?? []) === $meet_ids and ($state['align'] ?? '') === $align_fp) {
             $skipped ++;
             continue;
@@ -303,6 +510,14 @@ foreach ($targets as $lcidc_id => $target) {
     // 每則的公報印刷頁碼、章節 PDF 頁次（需要整冊 gazette-txt；黨團協商、PDF 轉的文件沒有）
     $pstat = (empty($target['reflow']) and $meta['gazette_id']) ? GazettePageLocator::locate($docs, $meta['gazette_id'], $meta['page_start']) : null;
     $tstat = GazetteSpeechTime::apply($docs, $align, $fulls);
+    foreach ($docs as &$d) $d['vote_id'] = null;
+    unset($d);
+    [$vl, $vn] = $link_votes($docs, $lcidc_id, $meta['term'], $info['date']);
+    [$bh, $bt] = $link_bills($docs, $meet_ids);
+    $bill_total['hit'] += $bh;
+    $bill_total['items'] += $bt;
+    $vote_total['linked'] += $vl;
+    $vote_total['votes'] += $vn;
     if ($pstat) {
         $page_total['hit'] += $pstat['hit'];
         $page_total['fill'] += $pstat['fill'];
@@ -391,5 +606,5 @@ if (!$dry) {
         ]);
     }
 }
-error_log(sprintf("處理 %d 份、%d 筆；略過 %d；失敗 %d；kinds=%s；time=%s；頁次=%s；機關=%s；圖片=%s", $done, $docs_total, $skipped, $errors,
-    json_encode($kinds_total, JSON_UNESCAPED_UNICODE), json_encode($time_total), json_encode($page_total), json_encode($org_total), json_encode($img_total)));
+error_log(sprintf("處理 %d 份、%d 筆；略過 %d；失敗 %d；kinds=%s；time=%s；頁次=%s；機關=%s；圖片=%s；表決=%s；議程項目=%s", $done, $docs_total, $skipped, $errors,
+    json_encode($kinds_total, JSON_UNESCAPED_UNICODE), json_encode($time_total), json_encode($page_total), json_encode($org_total), json_encode($img_total), json_encode($vote_total), json_encode($bill_total)));

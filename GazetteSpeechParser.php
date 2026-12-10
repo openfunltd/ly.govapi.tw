@@ -13,7 +13,7 @@
  */
 class GazetteSpeechParser
 {
-    const VERSION = 6; // 7（待升版）: 解析標題區塊（時間、地點、主席、議程、與會人員名單），官員／其他發言者對回名單補 speaker_org（2026-12-10）。6: 主席發言在「宣告結果」後接「新動作」的地方拆成多則（block_part），段落切分才能把結果和下一案分開（2026-12-09）。5: 非發言者的「某某：」與連續附件併成一則、分冊標記、標題判斷、逐則公報頁次（2026-12-09）。2: 原住民族姓名（羅馬拼音、「．」）的委員／官員正規化、委員名對回 legislator 寫法
+    const VERSION = 7; // 7: 院會報告事項議程項目拆成 agenda_items（案由、議事處意見、對到的議案編號）；宣讀的提案拆成 proposals（案由、提案人、連署人）、黨團共識拆成 consensus（條文、黨團代表）、宣讀表決連到 gazette_vote（vote_id）；解析標題區塊（時間、地點、主席、議程、與會人員名單），官員／其他發言者對回名單補 speaker_org（2026-12-10）。6: 主席發言在「宣告結果」後接「新動作」的地方拆成多則（block_part），段落切分才能把結果和下一案分開（2026-12-09）。5: 非發言者的「某某：」與連續附件併成一則、分冊標記、標題判斷、逐則公報頁次（2026-12-09）。2: 原住民族姓名（羅馬拼音、「．」）的委員／官員正規化、委員名對回 legislator 寫法
 
     // 「某某：」開頭但不是發言者的文件欄位（預算決議的提案人／連署人、公文的主旨／受文者、審查報告的案由／決議…）。
     // 比對前先去掉空白（「地　　點」「主 持 人」）。主持人、協商主持人是真的發言者，不放進來
@@ -435,6 +435,181 @@ class GazetteSpeechParser
         return $name;
     }
 
+    protected static $_name_index = [];
+
+    /**
+     * 提案人／連署人／黨團代表一行拆成委員姓名：去掉空白後用這屆名單（含別名）由長到短比對
+     * （公報名字中間常夾全形空白，如「范　雲」；名字之間的分隔也不一定是兩個全形空白）。
+     * 「XX立法院黨團」整段當黨團。回傳 ['names' => 正規化後的姓名, 'caucus' => 黨團或 null, 'rest' => 對不到的字]
+     */
+    public static function splitNames($str, $term)
+    {
+        if (!isset(self::$_name_index[$term])) {
+            $idx = [];
+            try {
+                foreach (GazetteParser::getNameList($term) as $alias => $full) {
+                    $k = preg_replace('#[\s　．‧·]+#u', '', $alias);
+                    if (mb_strlen($k) >= 2) $idx[$k] = $full;
+                }
+            } catch (Throwable $e) {
+            }
+            uksort($idx, fn($a, $b) => mb_strlen($b) - mb_strlen($a) ?: strcmp($a, $b));
+            self::$_name_index[$term] = $idx;
+        }
+        $idx = self::$_name_index[$term];
+        $rest = preg_replace('#[\s　．‧·、，,]+#u', '', (string)$str);
+        $names = [];
+        $caucus = null;
+        $junk = '';
+        while ($rest !== '') {
+            if (preg_match('#^(.{2,8}?立法院黨團)#u', $rest, $m)) {
+                $caucus = $m[1];
+                $rest = substr($rest, strlen($m[1]));
+                continue;
+            }
+            foreach ($idx as $k => $full) {
+                if (strncasecmp($rest, $k, strlen($k)) === 0) {
+                    $names[] = $full;
+                    $rest = substr($rest, strlen($k));
+                    continue 2;
+                }
+            }
+            $junk .= mb_substr($rest, 0, 1);
+            $rest = mb_substr($rest, 1);
+        }
+        return ['names' => $names, 'caucus' => $caucus, 'rest' => $junk];
+    }
+
+    /**
+     * 附件裡宣讀的提案（「XX黨團提案：／案由：…／提案人：…／連署人：…」，一則常包好幾案）拆成一案一筆。
+     * 每個「案由」開一案，案由前最多兩行短標題（「民進黨黨團提案：」「院會提案」）當標題、副標。
+     * 有任何一案沒有提案人／連署人就整則不拆（回空陣列），免得把別的東西當提案。
+     * 行號是這則 text 以 \n 切開後的索引（含頭含尾）。
+     */
+    public static function parseProposals($text, $term)
+    {
+        $lines = explode("\n", (string)$text);
+        $starts = [];
+        foreach ($lines as $i => $l) {
+            if (preg_match('#^\s*案\s*由[：:]#u', $l)) $starts[] = $i;
+        }
+        if (!$starts) return [];
+        $is_people = fn($l) => (bool)preg_match('#^\s*(提案人|連署人)[：:]#u', $l);
+        $is_head = fn($l) => trim($l) !== '' and mb_strlen(trim($l)) <= 30 and mb_strpos($l, '。') === false and !preg_match('#^\s*(提案人|連署人)[：:]#u', $l);
+        $card_start = [];
+        $floor = 0;
+        foreach ($starts as $j) {
+            $k = $j;
+            while ($k - 1 >= $floor and $k - 1 >= $j - 2 and $is_head($lines[$k - 1])) $k--;
+            $card_start[] = $k;
+            $floor = $j + 1;
+        }
+        $ret = [];
+        foreach ($starts as $n => $j) {
+            $end = ($card_start[$n + 1] ?? count($lines)) - 1;
+            while ($end > $j and trim($lines[$end]) === '') $end--;
+            $heads = array_values(array_map(fn($l) => rtrim(trim($l), '：:'), array_slice($lines, $card_start[$n], $j - $card_start[$n])));
+            $reason = trim(preg_replace('#^\s*案\s*由[：:]#u', '', $lines[$j]));
+            $other = [];
+            $people = ['提案人' => '', '連署人' => ''];
+            $cur = null;
+            for ($i = $j + 1; $i <= $end; $i++) {
+                $l = trim($lines[$i]);
+                if ($l === '') continue;
+                if ($is_people($l)) {
+                    $cur = mb_substr($l, 0, 3);
+                    $people[$cur] .= '　' . preg_replace('#^(提案人|連署人)[：:]#u', '', $l);
+                } elseif ($cur and mb_strpos($l, '：') === false and mb_strpos($l, '。') === false) {
+                    $people[$cur] .= '　' . $l;   // 連署人名單換行
+                } else {
+                    $cur = null;
+                    $other[] = $l;
+                }
+            }
+            if (trim($people['提案人'], '　') === '' and trim($people['連署人'], '　') === '') return [];
+            $p = self::splitNames($people['提案人'], $term);
+            $c = self::splitNames($people['連署人'], $term);
+            $ret[] = [
+                'title' => $heads[0] ?? null,
+                'subtitle' => $heads[1] ?? null,
+                'reason' => $reason,
+                'other_text' => $other ? implode("\n", $other) : null,
+                'caucus' => $p['caucus'],
+                'proposers' => $p['names'],
+                'cosigners' => $c['names'],
+                'proposers_raw' => trim($people['提案人'], '　') ?: null,
+                'cosigners_raw' => trim($people['連署人'], '　') ?: null,
+                'line_start' => $card_start[$n],
+                'line_end' => $end,
+            ];
+        }
+        return $ret;
+    }
+
+    /**
+     * 院會報告事項的議程項目：「一、本院委員盧縣一等16人擬具「…草案」，請審議案。」接著「議事處意見：擬請院會將本案交…審查。」。
+     * 會出現在附件（「項目：二、…」）或主席發言裡（「增列報告事項／一、…」「…無異議，通過。／七十四、…」）。
+     * 只認後面三行內有「議事處意見」的，免得把一般條列當議程。議案編號（陣列）之後由 import-speech 對議案補上。
+     */
+    public static function parseAgendaItems($text)
+    {
+        $lines = explode("\n", (string)$text);
+        $ret = [];
+        for ($i = 0; $i < count($lines); $i++) {
+            if (!preg_match('#^\s*(?:項目：)?([一二三四五六七八九十百○零]+)、(.+)$#u', $lines[$i], $m)) continue;
+            $body = trim($m[2]);
+            $op = null;
+            for ($j = $i + 1; $j < min($i + 4, count($lines)); $j++) {
+                $l = trim($lines[$j]);
+                if (preg_match('#^議事處意見[：:](.*)$#u', $l, $o)) { $op = $j; break; }
+                if (preg_match('#^(?:項目：)?[一二三四五六七八九十百○零]+、#u', $l)) break;
+                $body .= $l;
+            }
+            if (is_null($op)) continue;
+            $ret[] = [
+                'number' => GazetteTranscriptParser::parseNumber($m[1]),
+                'text' => $body,
+                'opinion' => trim($o[1]),
+                'bill_no' => [],    // 一個議程項目可能對到多筆議案（行政院一案送多部法律）
+                'bill_type' => [],
+                'line_start' => $i,
+                'line_end' => $op,
+            ];
+            $i = $op;
+        }
+        return $ret;
+    }
+
+    /**
+     * 發言裡附的「黨團共識」／「協商結論」：一行標題，接著條列，最後一行全是委員姓名（黨團代表）。
+     * 名單那行要整行都對得到人、至少兩人，不然不算（回 null）。
+     */
+    public static function parseConsensus($text, $term)
+    {
+        $lines = explode("\n", (string)$text);
+        $head = null;
+        foreach ($lines as $i => $l) {
+            if (preg_match('#^\s*((?:黨團)?(?:共識|協商結論))\s*[：:]?\s*$#u', $l)) { $head = $i; break; }
+        }
+        if (is_null($head)) return null;
+        for ($i = $head + 1; $i < count($lines); $i++) {
+            $l = trim($lines[$i]);
+            if ($l === '') continue;
+            $r = self::splitNames($l, $term);
+            if ($r['rest'] === '' and !$r['caucus'] and count($r['names']) >= 2) {
+                if ($i === $head + 1) return null;
+                return [
+                    'title' => trim($lines[$head], " 　：:"),
+                    'items' => array_values(array_filter(array_map('trim', array_slice($lines, $head + 1, $i - $head - 1)), 'strlen')),
+                    'representatives' => $r['names'],
+                    'line_start' => $head,
+                    'line_end' => $i,
+                ];
+            }
+        }
+        return null;
+    }
+
     /**
      * PDF 經 tika 轉出的 HTML（黨團協商紀錄：ppg 會議頁的附件或公報分冊 PDF）重排成 .doc 轉出的樣子，
      * 讓 GazetteTranscriptParser::parse 吃得下。PDF 版是 <div class="page"> 包著一行一個 <p>，
@@ -783,6 +958,14 @@ class GazetteSpeechParser
             }
             $d['text'] = trim(preg_replace("#\n{2,}#", "\n", preg_replace(self::IMG_MARK, '', $d['text'])));
             $d['chars'] = mb_strlen(preg_replace('#\s#u', '', $d['text']));
+        }
+        unset($d);
+
+        // 宣讀的提案（附件）、發言裡附的黨團共識拆成結構（2026-12-10，第 7 版）
+        foreach ($docs as &$d) {
+            $d['proposals'] = $d['kind'] === '附件' ? self::parseProposals($d['text'], $meta['term'] ?? null) : [];
+            $d['consensus'] = self::parseConsensus($d['text'], $meta['term'] ?? null);
+            $d['agenda_items'] = ($meta['meet_type'] ?? null) === '院會' ? self::parseAgendaItems($d['text']) : [];
         }
         unset($d);
 
