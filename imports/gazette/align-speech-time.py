@@ -37,7 +37,7 @@ import lyapi_es  # noqa: E402
 IVOD_DIR = os.path.join(HERE, '..', 'ivod')
 STATE_DIR = os.path.join(HERE, 'speech-state')
 OUT_DIR = os.path.join(HERE, 'speech-time-align')
-VERSION = 1
+VERSION = 2
 
 QLEN = 40            # 每則發言拿開頭幾個字去找
 WIN_SEC = 2400       # 定錨後往後找的視窗
@@ -46,6 +46,9 @@ TH = 0.45            # 視窗內接受的相似度（16 字以上）
 TH_SHORT = 0.75      # 16 字以下的短句
 TH_FIRST = 0.7       # 每份文件第一個定錨點
 TH_REANCHOR = 0.7    # 視窗外重新定錨
+WEAK_LEN = 30        # 短於這個字數、或相似度低於 WEAK_SC 的對齊點是「弱定錨」：
+WEAK_SC = 0.8        #   後面的長句若在它之前對得上，就判定它對錯（主席「謝謝○委員」這類制式句常跳到後面）
+WEAK_MAX_DROP = 2
 SPOKEN = ('發言', '主席程序')
 
 S2T = opencc.OpenCC('s2t')
@@ -145,6 +148,7 @@ def align_doc(docs, tl):
     """一份文件的發言（依 seq）→ {seq: (位置, 相似度)}"""
     out = {}
     pos, last, anchored = 0, -1, False
+    spos, weak = 0, []                       # 最後一個強定錨點之後的位置、之後的弱定錨點（seq）
     n = len(tl.text)
     for d in docs:
         if d.get('kind') not in SPOKEN:
@@ -166,11 +170,19 @@ def align_doc(docs, tl):
                     break
             return best
 
+        back = False
         if anchored:
             short = len(c) < 16              # 「謝謝」「是」這種到處都有，只在前一則後面一小段找
             hi = bisect.bisect_right(tl.times, tl.times[min(pos, n - 1)] + (WIN_SHORT if short else WIN_SEC))
             p, sc, ql = search(pos, hi)
             need = TH if ql >= 16 else TH_SHORT
+            if (p is None or sc < need) and weak:
+                # 前面有弱定錨點（制式短句、相似度不高）：可能是它對錯、往後跳了，從最後一個強定錨點後面再找一次
+                p2, sc2, ql2 = search(spos, hi)
+                # 一次最多推翻 2 個：表決時「報告院會，現有○○黨團提議重付表決」這種長制式句一再出現，不能拿來整串改寫
+                if (p2 is not None and p2 < pos and ql2 >= 16 and sc2 >= TH_REANCHOR
+                        and sum(1 for s in weak if out[s][0] >= p2) <= WEAK_MAX_DROP):
+                    p, sc, need, back = p2, sc2, TH_REANCHOR, True
             if p is None or sc < need:
                 p2, sc2, ql2 = search(pos, n)
                 if p2 is not None and ql2 >= 16 and sc2 >= TH_REANCHOR:
@@ -178,12 +190,22 @@ def align_doc(docs, tl):
         else:
             p, sc, ql = search(0, n)
             need = max(TH if ql >= 16 else TH_SHORT, TH_FIRST)
+        if back:
+            for s in weak:                   # 比這次還晚的弱定錨點都是錯的
+                if out[s][0] >= p:
+                    del out[s]
+            weak = [s for s in weak if s in out]
+            last = max((v[0] for v in out.values()), default=-1)
         if p is None or sc < need or p <= last:
             continue
         out[d['seq']] = (min(p, n - 1), sc)
         last = p
         pos = p + max(1, int(len(c) * 0.3))
         anchored = True
+        if len(c) >= WEAK_LEN and sc >= WEAK_SC:
+            spos, weak = pos, []
+        else:
+            weak.append(d['seq'])
     return out
 
 
