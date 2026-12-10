@@ -376,6 +376,27 @@ $link_bills = function (array &$docs, $meet_ids) use (&$bill_cache, $norm_bill) 
     unset($d);
     return [$hit, $total];
 };
+// 正式環境 ES：每批最多 bulk_max 筆（預設 500），每批之間停 bulk_sleep 秒（預設 0.3），429／逾時退避重試
+$bulk_max = intval(getenv('bulk_max')) ?: 500;
+$bulk_sleep = floatval(getenv('bulk_sleep') !== false ? getenv('bulk_sleep') : 0.3);
+$bulk_commit = function ($mapping, $first_error = null) use ($bulk_sleep) {
+    $err = $first_error;
+    for ($try = 0; $try < 6; $try ++) {
+        if ($err) {
+            $wait = 5 * (3 ** $try);
+            error_log(sprintf("bulk %s 失敗，%d 秒後重試：%s", $mapping, $wait, mb_strimwidth($err->getMessage(), 0, 200)));
+            sleep($wait);
+        }
+        try {
+            Elastic::dbBulkCommit($mapping);
+            if ($bulk_sleep > 0) usleep(intval($bulk_sleep * 1e6));
+            return;
+        } catch (Exception $e) {
+            $err = $e;
+        }
+    }
+    throw $err;
+};
 $touched_meets = [];
 // 跨場次名單索引（本場名單對不到時用）：所有有 header 的狀態檔
 foreach (glob("{$state_dir}/*.json") as $f) {
@@ -557,11 +578,16 @@ foreach ($targets as $lcidc_id => $target) {
     } else {
         Elastic::dbQuery('/{prefix}speech/_delete_by_query?conflicts=proceed&refresh=true', 'POST', json_encode(['query' => ['term' => ['lcidc_id' => $lcidc_id]]]));
         Elastic::$_bulk_errors = 0;
-        foreach ($docs as $doc) {
+        foreach ($docs as $i => $doc) {
             $doc['imported_at'] = $now;
-            Elastic::dbBulkInsert('speech', $doc['id'], $doc);
+            try {
+                Elastic::dbBulkInsert('speech', $doc['id'], $doc);   // 超過 1MB 會自動送出，失敗時資料還留在 pool
+            } catch (Exception $e) {
+                $bulk_commit('speech', $e);
+            }
+            if (($i + 1) % $bulk_max === 0) $bulk_commit('speech');
         }
-        Elastic::dbBulkCommit('speech');
+        $bulk_commit('speech');
         if (Elastic::$_bulk_errors) {
             // 寫入失敗（例如欄位值超出 mapping 範圍）：不留狀態檔，下次執行會重做
             error_log("{$lcidc_id}: 寫入 ES 失敗 " . Elastic::$_bulk_errors . " 筆");
