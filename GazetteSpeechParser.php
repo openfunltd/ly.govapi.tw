@@ -13,7 +13,7 @@
  */
 class GazetteSpeechParser
 {
-    const VERSION = 6; // 6: 主席發言在「宣告結果」後接「新動作」的地方拆成多則（block_part），段落切分才能把結果和下一案分開（2026-12-09）。5: 非發言者的「某某：」與連續附件併成一則、分冊標記、標題判斷、逐則公報頁次（2026-12-09）。2: 原住民族姓名（羅馬拼音、「．」）的委員／官員正規化、委員名對回 legislator 寫法
+    const VERSION = 6; // 7（待升版）: 解析標題區塊（時間、地點、主席、議程、與會人員名單），官員／其他發言者對回名單補 speaker_org（2026-12-10）。6: 主席發言在「宣告結果」後接「新動作」的地方拆成多則（block_part），段落切分才能把結果和下一案分開（2026-12-09）。5: 非發言者的「某某：」與連續附件併成一則、分冊標記、標題判斷、逐則公報頁次（2026-12-09）。2: 原住民族姓名（羅馬拼音、「．」）的委員／官員正規化、委員名對回 legislator 寫法
 
     // 「某某：」開頭但不是發言者的文件欄位（預算決議的提案人／連署人、公文的主旨／受文者、審查報告的案由／決議…）。
     // 比對前先去掉空白（「地　　點」「主 持 人」）。主持人、協商主持人是真的發言者，不放進來
@@ -63,8 +63,8 @@ class GazetteSpeechParser
     // 官員／其他身分的職稱，放在姓和名之間（例：林部長佳龍、曾主任委員智勇）
     // 職稱前可加修飾（榮譽理事長、兼任副教授、常務理事、創會理事長、代理主任委員）
     const TITLE_MODIFIER = '(?:榮譽|名譽|創會|兼任|常務|代理|首席|資深|客座|特聘|助理|講座)?';
-    const TITLE_PATTERN = self::TITLE_MODIFIER . '副?(?:主任委員|主任秘書|主任檢察官|委員長|監察委員|大法官|部長|次長|署長|局長|司長|處長|院長|秘書長|祕書長|總裁|董事長|總經理|主計長|人事長|審計長|參謀長|總談判代表|談判代表|高級管理師|管理師|執行長|執行秘書|廳長|校長|館長|所長|組長|科長|主任|代表|理事長|理事主席|理事|監事|董事|市長|縣長|檢察長|檢察官|法官|參謀總長|總長|司令|廠長|課長|專門委員|參事|顧問|研究員|召集人|幹事長|書記長|總召|總幹事|總監|發言人|會長|教授|講師|律師|醫師|建築師|會計師|技師|社工師|護理師|藥師|心理師|牧師|博士|秘書|祕書|經理|創辦人|負責人|記者|先生|女士|小姐)';
-    const NON_OFFICIAL_TITLES = ['教授', '講師', '律師', '醫師', '建築師', '會計師', '技師', '社工師', '護理師', '藥師', '心理師', '牧師', '博士', '先生', '女士', '小姐', '會長', '理事長', '理事主席', '理事', '監事', '董事', '代表', '召集人', '研究員', '經理', '創辦人', '負責人', '記者'];
+    const TITLE_PATTERN = self::TITLE_MODIFIER . '副?(?:主任委員|主任秘書|主任檢察官|委員長|監察委員|大法官|部長|次長|署長|局長|司長|處長|院長|秘書長|祕書長|總裁|董事長|總經理|主計長|人事長|審計長|參謀長|總談判代表|談判代表|高級管理師|管理師|執行長|執行秘書|廳長|校長|館長|所長|組長|科長|主任|代表|理事長|理事主席|理事|監事|董事|市長|縣長|檢察長|檢察官|法官|參謀總長|總長|司令|廠長|課長|專門委員|參事|顧問|研究員|召集人|幹事長|書記長|總召|總幹事|總監|發言人|會長|教授|講師|律師|醫師|建築師|會計師|技師|社工師|護理師|藥師|心理師|牧師|博士|秘書|祕書|經理|創辦人|負責人|記者|法務長|總督察長|督察長|教育長|執行官|指揮官|管制長|營運長|偵查員|偵察員|台長|場長|監察人|技正|視察|稽核|大隊長|隊長|督學|技監|主計官|總稽查|公使|大使|局長|先生|女士|小姐)';
+    const NON_OFFICIAL_TITLES = ['教授', '講師', '律師', '醫師', '建築師', '會計師', '技師', '社工師', '護理師', '藥師', '心理師', '牧師', '博士', '先生', '女士', '小姐', '會長', '理事長', '理事主席', '理事', '監事', '董事', '代表', '召集人', '研究員', '經理', '創辦人', '負責人', '記者', '營運長', '監察人'];
 
     /**
      * 發言者原文 → [name, role, title]
@@ -115,6 +115,204 @@ class GazetteSpeechParser
             return [$m[1] . $m[3], self::titleRole($title), $title];
         }
         return [$raw, '其他', null];
+    }
+
+    // 會議紀錄開頭的欄位：名單類的值一行一人，其餘照原文（多行以 \n 接起）
+    const HEADER_FIELDS = ['時間', '地點', '主席', '秘書長', '副秘書長', '議程', '討論題綱', '討論提綱', '答詢官員', '列席官員', '出席官員',
+        '出席委員', '列席委員', '請假委員', '專門委員', '主任秘書', '紀錄', '發言學者專家及機關團體代表', '出席學者專家及機關團體代表', '發言學者專家', '出席學者專家', '協商主題'];
+    const HEADER_PERSON_FIELDS = ['答詢官員', '列席官員', '出席官員', '發言學者專家及機關團體代表', '出席學者專家及機關團體代表', '發言學者專家', '出席學者專家'];
+
+    /**
+     * 會議紀錄開頭（標題區塊）→ 結構化欄位。
+     * 「時　　間　中華民國…」一行一欄，欄名字間可有空白，值可跨多行到下一個欄名為止；「繼續開會」是院會標題的結尾。
+     * 回傳 ['會議名稱' => …, '時間' => …, '地點' => …, '主席' => …, '議程' => …, '與會人員' => [['分組' => 答詢官員, '原文' => …, '機關' => …, '職稱' => …, '姓名' => …, '備註' => …], …]]
+     * 與會人員的「分組」照公報原文：答詢官員、發言學者專家及機關團體代表，名單內有「一、出席學者專家」小標時用小標，院會的秘書長、副秘書長也在內
+     */
+    public static function parseHeader(array $lines)
+    {
+        static $key_re = null;
+        if (is_null($key_re)) {
+            $alts = [];
+            $fields = self::HEADER_FIELDS;
+            usort($fields, fn($a, $b) => mb_strlen($b) - mb_strlen($a));
+            foreach ($fields as $f) {
+                $alts[] = implode('[\s　]*', preg_split('//u', $f, -1, PREG_SPLIT_NO_EMPTY));
+            }
+            $key_re = '#^(' . implode('|', $alts) . ')(?:[\s　：:]+|$)(.*)$#u';
+        }
+        $ret = [];
+        $field = null;
+        $title = [];
+        foreach ($lines as $line) {
+            $line = trim($line);
+            $m = [];
+            if ($line === '') continue;
+            if (preg_match('#^繼續開會$#u', preg_replace('#[\s　]#u', '', $line))) break;
+            // 黨團協商紀錄（PDF 轉出）欄名與值之間沒有空白：「時間中華民國…」「地點本院…」「主席韓院長國瑜」
+            if (preg_match('#^(時間)(中華民國.*)$|^(地點)(本院.*)$|^(主席)(.{1,4}(?:院長|委員).*)$|^(協商主題)(.*)$#u', $line, $mm)) {
+                $mm = array_values(array_filter(array_slice($mm, 1), fn($x) => $x !== ''));
+                $m = [null, $mm[0], $mm[1] ?? ''];
+            }
+            if (isset($m[1]) or preg_match($key_re, $line, $m)) {
+                $field = preg_replace('#[\s　]#u', '', $m[1]);
+                $ret[$field] = $ret[$field] ?? [];
+                if (trim($m[2]) !== '') $ret[$field][] = trim($m[2]);
+                continue;
+            }
+            if (is_null($field)) {
+                $title[] = $line;
+            } else {
+                $ret[$field][] = $line;
+            }
+        }
+        $out = [];
+        // 「委員會紀錄」是公報分類標題，不是會議名稱
+        $title = array_values(array_filter($title, fn($l) => !preg_match('#^(委員會|院會|公聽會|黨團協商)?紀錄$#u', $l)));
+        if ($title) $out['會議名稱'] = implode('', $title);
+        foreach ($ret as $f => $vals) {
+            if (in_array($f, self::HEADER_PERSON_FIELDS)) {
+                $persons = [];
+                $group = null;
+                $pending = '';
+                foreach ($vals as $v) {
+                    // 2 個以上空白分人；但「李　　綱」是兩字名中間排版空白：單一個字的片段接回前一段
+                    $parts = [];
+                    foreach (preg_split('#[\s　]{2,}#u', $v) as $p) {
+                        if ($parts and mb_strlen(trim($p)) == 1 and !preg_match('#^[一二三四五六七八九十]$#u', trim($p))) {
+                            $parts[count($parts) - 1] .= trim($p);
+                        } elseif ($parts and mb_strlen(end($parts)) == 1 and !preg_match('#^[一二三四五六七八九十]$#u', end($parts))) {
+                            $parts[count($parts) - 1] .= trim($p);
+                        } else {
+                            $parts[] = $p;
+                        }
+                    }
+                    foreach ($parts as $p) {
+                        $p = trim($p);
+                        if ($p === '') continue;
+                        if (preg_match('#^(?:[一二三四五六七八九十]+、)?((?:出席|列席|發言)?(?:學者專家|政府機關代表|機關代表|機關團體代表|團體代表)(?:及機關團體代表)?)$#u', $p, $gm)) {
+                            $group = $gm[1];
+                            continue;
+                        }
+                        if (preg_match('#^[一二三四五六七八九十]+$#u', $p)) continue;
+                        $person = self::parsePerson($pending . $p);
+                        if (is_null($person['姓名']) and $pending === '' and preg_match('#' . self::PERSON_TITLE_PATTERN . '$#u', $p)) {
+                            // 「…基金主持人」換行接「實施平均地權基金基金主持人董建宏」：同一人
+                            $pending = $p;
+                            continue;
+                        }
+                        $pending = '';
+                        $persons[] = ['分組' => $group ?? $f] + $person;
+                    }
+                }
+                if ($pending !== '') $persons[] = ['分組' => $group ?? $f] + self::parsePerson($pending);
+                $out['與會人員'] = array_merge($out['與會人員'] ?? [], $persons);
+            } elseif (in_array($f, ['秘書長', '副秘書長'])) {
+                // 院會的「秘書長　周萬來」：立法院的幕僚，也放進與會人員
+                foreach ($vals as $v) {
+                    $out['與會人員'][] = ['分組' => $f, '原文' => $f . $v, '機關' => '立法院', '職稱' => $f, '姓名' => preg_replace('#[\s　]#u', '', $v)];
+                }
+            } else {
+                $out[$f] = implode("\n", $vals);
+            }
+        }
+        return $out;
+    }
+
+    // 名單裡的職稱（比發言者職稱多幾種只出現在全稱的）
+    const PERSON_TITLE_PATTERN = '(?:政務|常務|主持|兼任|專任|代理|榮譽|名譽|創會|常務|首席|資深|客座|特聘|助理|講座)?副?(?:主任委員|主任秘書|主任檢察官|委員長|監察委員|大法官|部長|次長|署長|局長|司長|處長|院長|秘書長|祕書長|總裁|董事長|總經理|主計長|人事長|審計長|參謀長|參謀總長|總長|總談判代表|談判代表|執行長|執行官|執行秘書|廳長|校長|館長|所長|組長|科長|主任|代表|理事長|理事主席|理事|監事|董事|市長|縣長|檢察總長|檢察長|檢察官|法官|司令|廠長|課長|專門委員|參事|顧問|研究員|召集人|幹事長|書記長|總幹事|總監|發言人|會長|教授|教師|講師|律師|醫師|建築師|會計師|技師|社工師|護理師|藥師|心理師|牧師|博士|秘書|祕書|經理|創辦人|負責人|記者|總編輯|主委|委員|政務委員|特派員|警政署長|總裁|行長|主秘|專員|分析師|工程師|研究助理|學生|代表人|副總裁|總主筆|主持人|法務長|簡任視察|視察|總督察長|督察長|教育長|教練|運動教練|簡任稽核|稽核|簡任技正|技正|簡任正工程司|正工程司|工程司|共同發起人|發起人|大隊長|隊長|偵查員|偵察員|少將|中將|上將|總管理師|管理師|督導|特助|導師|簡任秘書|簡任編審|編審|專門委員|技監|主計官|審計官|稽察|秘書長|召集委員|召委|常務監事|理監事|社長|董事長|執行董事|理事長特助|總經理|副理|協理|處長|室主任|營運長|議員|議長|場長|台長|管制長|警政監|參議|指揮官|總士官長|督學|聘任督學|承辦人|業務承辦人|消費者保護官|保護官|副總|主席|研究專員|專案經理|秘書長|總召集人|調查官|警務正|警監|科員|股長|課長|站長|處長|隊員|分局長|館員|院士|作家|導演|醫事檢驗師|營養師|物理治療師|職能治療師|農民|漁民|居民|家長|代言人|理事|會員)';
+
+    /**
+     * 名單的一人：「內政部部長劉世芳」→ ['原文' => …, '機關' => 內政部, '職稱' => 部長, '姓名' => 劉世芳]。
+     * 名字取最後 3、2、4 個字（原住民族名含 ‧．· 或拉丁字母時整段取），前面要剛好以職稱結尾；職稱前面的都算機關。
+     */
+    public static function parsePerson($raw)
+    {
+        $s = preg_replace('#[\s　]+(?![A-Za-z])|(?<![A-Za-z])[\s　]+#u', '', trim($raw));
+        // 名字後的備註：「（退休）」「（兼海巡署署長）」「（上午）」、軍階、先生女士
+        $note = [];
+        while (preg_match('#^(.+?)([（(][^（）()]*[）)]|中將|少將|上將|先生|女士)$#u', $s, $nm)) {
+            array_unshift($note, trim($nm[2], '（）()'));
+            $s = $nm[1];
+        }
+        $ret = self::parsePersonCore($raw, $s);
+        if ($note) $ret['備註'] = implode('、', $note);
+        return $ret;
+    }
+
+    protected static function parsePersonCore($raw, $s)
+    {
+        // 原住民族名含拉丁字母或音節點（「…主任委員曾智勇Ljaucu．Zingrur」「…主任委員夷將‧拔路兒」「…處長羅赫踛Helu CHiu」）：
+        // 從第一個拉丁字母／音節點起都是名字，前面再接 0–4 個漢字，剩下的要剛好以職稱結尾
+        if (preg_match('#^(.*?)([A-Za-z．‧·].*)$#u', $s, $lm)) {
+            foreach ([3, 2, 4, 1, 0] as $n) {
+                if (mb_strlen($lm[1]) <= $n) continue;
+                $rest = mb_substr($lm[1], 0, mb_strlen($lm[1]) - $n);
+                if (preg_match('#^(.*?)(' . self::PERSON_TITLE_PATTERN . ')$#u', $rest, $m)) {
+                    return ['原文' => $raw, '機關' => $m[1], '職稱' => $m[2], '姓名' => mb_substr($lm[1], mb_strlen($rest)) . $lm[2]];
+                }
+            }
+        }
+        foreach ([3, 2, 4] as $n) {
+            if (mb_strlen($s) <= $n) continue;
+            $name = mb_substr($s, -$n);
+            $rest = mb_substr($s, 0, -$n);
+            if (preg_match('#^(.*?)(' . self::PERSON_TITLE_PATTERN . ')$#u', $rest, $m)) {
+                return ['原文' => $raw, '機關' => $m[1], '職稱' => $m[2], '姓名' => $name];
+            }
+        }
+        return ['原文' => $raw, '機關' => null, '職稱' => null, '姓名' => null];
+    }
+
+    /**
+     * 發言者（「洪部長申翰」）對回標題區塊的名單（答詢官員、發言學者專家…），回傳名單的那一人或 null。
+     * 先比姓名；同名多人再比職稱；姓名對不到（公報打錯字）時，同姓、同職稱且唯一也算。
+     */
+    public static function matchPerson($name, $title, array $persons)
+    {
+        $key = self::nameKey($name);
+        if ($key === '') return null;
+        // 名單寫「曾智勇Ljaucu．Zingrur」、發言者寫「曾主任委員智勇」：漢名相同、後面接拉丁拼音也算
+        $hits = array_values(array_filter($persons, function ($p) use ($key) {
+            if (!$p['姓名']) return false;
+            $pk = self::nameKey($p['姓名']);
+            return $pk === $key or (str_starts_with($pk, $key) and preg_match('#^[a-z]#', substr($pk, strlen($key))));
+        }));
+        if (count($hits) > 1 and $title) {
+            $t = array_values(array_filter($hits, fn($p) => str_ends_with((string)$p['職稱'], $title)));
+            if ($t) $hits = $t;
+        }
+        if (count($hits) >= 1) return $hits[0];
+        if (!$title) return null;
+        $first = mb_substr($name, 0, 1);
+        $hits = array_values(array_filter($persons, fn($p) => $p['姓名'] and mb_substr($p['姓名'], 0, 1) === $first and str_ends_with((string)$p['職稱'], $title)));
+        return count($hits) == 1 ? $hits[0] : null;
+    }
+
+    /** 跨場次的名單索引：nameKey(姓名) → [[機關, 職稱, 日期], …]（import-speech 從各文件狀態檔的 header 建） */
+    public static $person_index = [];
+
+    public static function indexPersons(array $persons, $date)
+    {
+        foreach ($persons as $p) {
+            if (empty($p['姓名']) or empty($p['機關']) or empty($p['職稱'])) continue;
+            // 原住民族名只用漢名當 key（發言者寫「曾主任委員智勇」）
+            $k = preg_replace('#[a-z].*$#', '', self::nameKey($p['姓名'])) ?: self::nameKey($p['姓名']);
+            self::$person_index[$k][] = [$p['機關'], $p['職稱'], (string)$date];
+        }
+    }
+
+    /** 本場名單對不到時查別場：同姓名、職稱相同（結尾相同），取日期最接近的那場的機關 */
+    public static function matchPersonIndex($name, $title, $date)
+    {
+        if (!$title) return null;
+        $k = self::nameKey($name);
+        $best = null; $best_diff = null;
+        foreach (self::$person_index[$k] ?? [] as [$org, $ptitle, $pdate]) {
+            if (!str_ends_with($ptitle, $title)) continue;
+            $diff = ($date and $pdate) ? abs(strtotime($date) - strtotime($pdate)) : PHP_INT_MAX;
+            if (is_null($best) or $diff < $best_diff) { $best = $org; $best_diff = $diff; }
+        }
+        return $best;
     }
 
     // 職稱 → 身分：政府機關的職稱算官員，學者、專業人士、民間團體算其他
@@ -299,6 +497,7 @@ class GazetteSpeechParser
         };
 
         $docs = [];
+        $header = null;
         $seq = 0;
         $section = null;
         $in_minutes = false;
@@ -363,6 +562,9 @@ class GazetteSpeechParser
             if ($block_idx == 0 and !count($docs)) {
                 // 有會議標題、時間、地點、主席才是標題；沒有的（續冊開頭直接是審查結果、預算表）是附件
                 $kind = (preg_grep('#紀錄|議事錄|^時[\s　]*間|^地[\s　]*點|^主[\s　]*席|^繼續開會#u', $lines)) ? '標題' : '附件';
+                if ($kind === '標題') {
+                    $header = self::parseHeader($lines);
+                }
             } elseif (strpos($first, '段落：議事錄：') === 0) {
                 $kind = '議事錄';
                 $in_minutes = true;
@@ -493,7 +695,37 @@ class GazetteSpeechParser
             $kind = $block_kind;
         }
 
+        // 官員、其他身分的發言者對回名單補機關：先看這份文件的標題區塊，再看同一場其他文件的（$meta['persons']，多天會議的續篇沒有名單）
+        $persons = array_merge($header['與會人員'] ?? [], $meta['persons'] ?? []);
+        $org_stat = ['list' => 0, 'index' => 0, 'staff' => 0, 'none' => 0];
+        $org_cache = [];
+        foreach ($docs as &$d) {
+            $d['speaker_org'] = null;
+            if (!in_array($d['speaker_role'], ['官員', '其他']) or !$d['speaker_name']) continue;
+            $title = preg_replace('#^書面.*$#u', '', (string)$d['speaker_title']) ?: null;
+            $ck = $d['speaker_name'] . '|' . $title;
+            if (!array_key_exists($ck, $org_cache)) {
+                $p = self::matchPerson($d['speaker_name'], $title, $persons);
+                if ($p and $p['機關']) {
+                    $org_cache[$ck] = [$p['機關'], 'list'];
+                } elseif ($org = self::matchPersonIndex($d['speaker_name'], $title, $date)) {
+                    // 這份文件開頭沒有名單（有些委員會紀錄只有時間地點主席），用別場名單裡同姓名同職稱的人
+                    $org_cache[$ck] = [$org, 'index'];
+                } elseif ($d['speaker_role'] === '官員' and in_array($title, ['主任秘書', '秘書長', '副秘書長', '專門委員'])) {
+                    // 名單上沒有的主任秘書、秘書長是立法院自己的幕僚（委員會主任秘書、院會秘書長）
+                    $org_cache[$ck] = ['立法院', 'staff'];
+                } else {
+                    $org_cache[$ck] = [null, 'none'];
+                }
+            }
+            [$d['speaker_org'], $how] = $org_cache[$ck];
+            $org_stat[$how] ++;
+        }
+        unset($d);
+
         $info = [
+            'header' => $header,
+            'org' => $org_stat,
             'title' => $ret->title ?? null,
             'date' => $date,
             'chair' => $chair_name,

@@ -75,6 +75,7 @@ if (!$dry) {
     // 後來加的欄位（已存在的 index 也要補 mapping，不然會被 dynamic mapping 猜成 text／long）
     Elastic::dbQuery('/{prefix}speech/_mapping', 'PUT', json_encode(['properties' => [
         'pdf_file' => ['type' => 'keyword'], 'pdf_page' => ['type' => 'integer'], 'block_part' => ['type' => 'integer'],
+        'speaker_org' => ['type' => 'keyword'],
     ]]));
 }
 
@@ -159,7 +160,30 @@ $get_ivods = function($meet_id) use (&$ivod_cache) {
     return $ivod_cache[$meet_id] = [$clips, $fulls];
 };
 
+// 依文件編號處理：同一場的第一份（有標題區塊、名單）先做，續篇才拿得到名單
+ksort($targets);
+// 同一場會議的文件（多天會議的續篇沒有標題區塊，名單要拿同場其他文件的）；標題解析結果存在狀態檔的 header
+$meet_docs = [];
+foreach ($targets as $lcidc_id => $target) {
+    foreach (array_keys($target['meets']) as $mid) $meet_docs[$mid][] = $lcidc_id;
+}
+$headers = [];
+$get_header = function ($lcidc_id) use (&$headers, $state_dir) {
+    if (!array_key_exists($lcidc_id, $headers)) {
+        $st = @json_decode(@file_get_contents("{$state_dir}/{$lcidc_id}.json"), true);
+        $headers[$lcidc_id] = ($st and ($st['version'] ?? 0) === GazetteSpeechParser::VERSION) ? ['header' => $st['header'] ?? null, 'date' => $st['date'] ?? null] : null;
+    }
+    return $headers[$lcidc_id];
+};
+$touched_meets = [];
+// 跨場次名單索引（本場名單對不到時用）：所有有 header 的狀態檔
+foreach (glob("{$state_dir}/*.json") as $f) {
+    $st = json_decode(file_get_contents($f), true);
+    if (!empty($st['header']['與會人員'])) GazetteSpeechParser::indexPersons($st['header']['與會人員'], $st['date'] ?? null);
+}
+
 $done = 0; $skipped = 0; $docs_total = 0; $errors = 0; $now = date('c');
+$org_total = [];
 $kinds_total = []; $time_total = []; $page_total = ['hit' => 0, 'fill' => 0, 'none' => 0, 'notxt' => 0];
 foreach ($targets as $lcidc_id => $target) {
     if ($done >= $limit) break;
@@ -218,7 +242,15 @@ foreach ($targets as $lcidc_id => $target) {
         'source_url' => $record->pdf_url ?? sprintf('https://lydata.ronny-s3.click/agenda-tikahtml/LCIDC01_%s.doc.html', $lcidc_id),
         'clips' => $clips,
         'fulls' => $fulls,
+        'persons' => [],
     ];
+    foreach ($meet_ids as $mid) {
+        foreach ($meet_docs[$mid] ?? [] as $other) {
+            if ($other !== $lcidc_id and ($h = $get_header($other)) and !empty($h['header']['與會人員'])) {
+                $meta['persons'] = array_merge($meta['persons'], $h['header']['與會人員']);
+            }
+        }
+    }
     if (!empty($target['reflow'])) {
         $meta['date'] = $record->meetingDate[0] ?? null;
     }
@@ -253,11 +285,23 @@ foreach ($targets as $lcidc_id => $target) {
         $page_total['notxt'] += count($docs);
     }
     foreach ($info['kinds'] as $k => $v) $kinds_total[$k] = ($kinds_total[$k] ?? 0) + $v;
+    foreach ($info['org'] as $k => $v) $org_total[$k] = ($org_total[$k] ?? 0) + $v;
+    $headers[$lcidc_id] = ['header' => $info['header'], 'date' => $info['date']];
+    if (!empty($info['header']['與會人員'])) GazetteSpeechParser::indexPersons($info['header']['與會人員'], $info['date']);
+    foreach ($meet_ids as $mid) $touched_meets[$mid] = true;
     foreach ($info['time'] as $k => $v) $time_total[$k] = ($time_total[$k] ?? 0) + $v;
 
     if ($dry) {
-        printf("%s %s %s %s: %d blocks, %d turns (%d with clip), kinds=%s, time=%s, clips=%d fulls=%d, pages=%s\n", $lcidc_id, implode(',', $meet_ids), $info['date'], $info['chair'],
-            $info['blocks'], $info['turns'], $info['turns_with_clip'], json_encode($info['kinds'], JSON_UNESCAPED_UNICODE), json_encode($info['time']) . ($align ? ' ai=' . json_encode($tstat) : ''), count($clips), count($fulls), json_encode($pstat));
+        printf("%s %s %s %s: %d blocks, %d turns (%d with clip), kinds=%s, time=%s, clips=%d fulls=%d, pages=%s, org=%s\n", $lcidc_id, implode(',', $meet_ids), $info['date'], $info['chair'],
+            $info['blocks'], $info['turns'], $info['turns_with_clip'], json_encode($info['kinds'], JSON_UNESCAPED_UNICODE), json_encode($info['time']) . ($align ? ' ai=' . json_encode($tstat) : ''), count($clips), count($fulls), json_encode($pstat), json_encode($info['org']));
+        if (getenv('show_header')) {
+            echo '  ' . json_encode($info['header'], JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT | JSON_INVALID_UTF8_SUBSTITUTE) . "\n";
+            foreach ($docs as $d) {
+                if ($d['speaker_org'] or in_array($d['speaker_role'], ['官員', '其他'])) $orgs["{$d['speaker_raw']}\t{$d['speaker_org']}"] = true;
+            }
+            echo '  ' . implode("\n  ", array_keys($orgs ?? [])) . "\n";
+            $orgs = [];
+        }
         if (getenv('dump_json')) {
             // 測試用：把這份文件解析出的發言整批輸出成 JSON lines（寫到 dump_json 指定的檔案）
             foreach ($docs as $d) file_put_contents(getenv('dump_json'), json_encode($d, JSON_UNESCAPED_UNICODE) . "\n", FILE_APPEND);
@@ -283,7 +327,8 @@ foreach ($targets as $lcidc_id => $target) {
             if (file_exists($state_file)) unlink($state_file);
             continue;
         }
-        file_put_contents($state_file, json_encode(['md5' => $md5, 'version' => GazetteSpeechParser::VERSION, 'meets' => $meet_ids, 'align' => $align_fp, 'blocks' => count($docs), 'imported_at' => $now]));
+        file_put_contents($state_file, json_encode(['md5' => $md5, 'version' => GazetteSpeechParser::VERSION, 'meets' => $meet_ids, 'align' => $align_fp, 'blocks' => count($docs), 'imported_at' => $now,
+            'date' => $info['date'], 'header' => $info['header']], JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE));
     }
     $docs_total += count($docs);
     $done ++;
@@ -293,6 +338,20 @@ foreach ($targets as $lcidc_id => $target) {
         while (in_array(intval(date('G')), $quiet_hours) and intval(date('i')) < 30) {
             sleep(60);
         }
+    }
+}
+// 會議紀錄開頭的結構化資訊寫回 meet（gazette_header；v2 叫 公報會議資訊）：同場每份有標題區塊的文件一筆，依文件編號排
+if (!$dry) {
+    foreach (array_keys($touched_meets) as $mid) {
+        $list = [];
+        $ids = $meet_docs[$mid] ?? [];
+        sort($ids);
+        foreach ($ids as $lcidc_id) {
+            $h = $get_header($lcidc_id);
+            if (!$h or empty($h['header'])) continue;
+            $list[] = array_merge(['文件編號' => $lcidc_id, '日期' => $h['date']], $h['header']);
+        }
+        Elastic::dbBulkInsert('meet', $mid, ['gazette_header' => $list]);
     }
 }
 if (!$dry) {
@@ -305,5 +364,5 @@ if (!$dry) {
         ]);
     }
 }
-error_log(sprintf("處理 %d 份、%d 筆；略過 %d；失敗 %d；kinds=%s；time=%s；頁次=%s", $done, $docs_total, $skipped, $errors,
-    json_encode($kinds_total, JSON_UNESCAPED_UNICODE), json_encode($time_total), json_encode($page_total)));
+error_log(sprintf("處理 %d 份、%d 筆；略過 %d；失敗 %d；kinds=%s；time=%s；頁次=%s；機關=%s", $done, $docs_total, $skipped, $errors,
+    json_encode($kinds_total, JSON_UNESCAPED_UNICODE), json_encode($time_total), json_encode($page_total), json_encode($org_total)));
