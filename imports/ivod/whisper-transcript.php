@@ -85,6 +85,9 @@ function pipeline_to_transcript($v, $job_result) {
             'json' => json_encode(['segments' => $whisperx_segs], JSON_UNESCAPED_UNICODE),
         ],
     ];
+    if (!empty($job_result->result->no_speech)) {
+        $data->no_speech = true;
+    }
 
     return $data;
 }
@@ -155,6 +158,11 @@ foreach (glob($ivod_dir . '/ivod-asr-jobs/*.json') ?: [] as $f) {
 function empty_result_retry($v, $result) {
     global $ivod_dir, $asr_input_dir;
     if (!empty($result->result->segments)) return false;
+    // asr-tool 判定整支沒有人說話（例如會議一直沒開始，只錄到底噪）會帶 no_speech=true：這是正確結果，直接存、不重送
+    if (!empty($result->result->no_speech)) {
+        error_log("asr no_speech {$v}: 無語音，照常存");
+        return false;
+    }
     $mark = $ivod_dir . "/wav/{$v}.wav.asr-empty";
     $n = file_exists($mark) ? count(file($mark, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES)) : 0;
     if ($n >= 2) {
