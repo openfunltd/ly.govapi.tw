@@ -76,6 +76,7 @@ if (!$dry) {
     Elastic::dbQuery('/{prefix}speech/_mapping', 'PUT', json_encode(['properties' => [
         'pdf_file' => ['type' => 'keyword'], 'pdf_page' => ['type' => 'integer'], 'block_part' => ['type' => 'integer'],
         'speaker_org' => ['type' => 'keyword'],
+        'images' => ['properties' => ['url' => ['type' => 'keyword'], 'thumb' => ['type' => 'keyword'], 'width' => ['type' => 'integer'], 'height' => ['type' => 'integer']]],
     ]]));
 }
 
@@ -184,6 +185,29 @@ foreach (glob("{$state_dir}/*.json") as $f) {
 
 $done = 0; $skipped = 0; $docs_total = 0; $errors = 0; $now = date('c');
 $org_total = [];
+$img_total = ['hit' => 0, 'miss' => 0];
+// 公報內的圖片：tika 版只有 image12.jpg 這種名字，對到 unoserver 版抽出來的 agenda-pic（LYLib::parseDoc），縮圖在 agenda-pic-thumb
+$pic_dir = __DIR__ . '/agenda-pic';
+$pic_url = 'https://lydata.ronny-s3.click/agenda-pic/';
+$thumb_url = 'https://lydata.ronny-s3.click/agenda-pic-thumb/';
+$get_images = function ($lcidc_id, $html) use ($html_dir, $pic_dir, $pic_url, $thumb_url) {
+    if (strpos($html, 'embedded:image') === false) return [];
+    $lo = @file_get_contents(dirname($html_dir) . "/agenda-html/LCIDC01_{$lcidc_id}.doc.html");
+    if (!$lo) return [];
+    $images = [];
+    foreach (GazetteSpeechParser::mapImages($html, $lo) as $name => $file) {
+        $size = @getimagesize("{$pic_dir}/{$file}");
+        if (!$size or $size[0] < 100 or $size[1] < 100) continue;
+        $thumb = LYLib::picThumbPath("{$pic_dir}/{$file}");
+        $images[$name] = [
+            'url' => $pic_url . $file,
+            'thumb' => file_exists($thumb) ? $thumb_url . basename($thumb) : null,
+            'width' => $size[0],
+            'height' => $size[1],
+        ];
+    }
+    return $images;
+};
 $kinds_total = []; $time_total = []; $page_total = ['hit' => 0, 'fill' => 0, 'none' => 0, 'notxt' => 0];
 foreach ($targets as $lcidc_id => $target) {
     if ($done >= $limit) break;
@@ -253,6 +277,8 @@ foreach ($targets as $lcidc_id => $target) {
     }
     if (!empty($target['reflow'])) {
         $meta['date'] = $record->meetingDate[0] ?? null;
+    } else {
+        $meta['images'] = $get_images($lcidc_id, $html);
     }
     try {
         [$docs, $info] = GazetteSpeechParser::build(!empty($target['reflow']) ? GazetteSpeechParser::reflowPdfHtml($html) : $html, $meta);
@@ -286,6 +312,7 @@ foreach ($targets as $lcidc_id => $target) {
     }
     foreach ($info['kinds'] as $k => $v) $kinds_total[$k] = ($kinds_total[$k] ?? 0) + $v;
     foreach ($info['org'] as $k => $v) $org_total[$k] = ($org_total[$k] ?? 0) + $v;
+    foreach ($info['img'] as $k => $v) $img_total[$k] += $v;
     $headers[$lcidc_id] = ['header' => $info['header'], 'date' => $info['date']];
     if (!empty($info['header']['與會人員'])) GazetteSpeechParser::indexPersons($info['header']['與會人員'], $info['date']);
     foreach ($meet_ids as $mid) $touched_meets[$mid] = true;
@@ -364,5 +391,5 @@ if (!$dry) {
         ]);
     }
 }
-error_log(sprintf("處理 %d 份、%d 筆；略過 %d；失敗 %d；kinds=%s；time=%s；頁次=%s；機關=%s", $done, $docs_total, $skipped, $errors,
-    json_encode($kinds_total, JSON_UNESCAPED_UNICODE), json_encode($time_total), json_encode($page_total), json_encode($org_total)));
+error_log(sprintf("處理 %d 份、%d 筆；略過 %d；失敗 %d；kinds=%s；time=%s；頁次=%s；機關=%s；圖片=%s", $done, $docs_total, $skipped, $errors,
+    json_encode($kinds_total, JSON_UNESCAPED_UNICODE), json_encode($time_total), json_encode($page_total), json_encode($org_total), json_encode($img_total)));

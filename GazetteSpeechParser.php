@@ -17,6 +17,8 @@ class GazetteSpeechParser
 
     // 「某某：」開頭但不是發言者的文件欄位（預算決議的提案人／連署人、公文的主旨／受文者、審查報告的案由／決議…）。
     // 比對前先去掉空白（「地　　點」「主 持 人」）。主持人、協商主持人是真的發言者，不放進來
+    // tika HTML 的 <img src="embedded:image12.jpg"> 先換成這個文字標記跟著發言走，build() 最後再抽成 images 欄位
+    const IMG_MARK = '#〔圖(image\d+\.\w+)〕#u';
     const VOLUME_MARK = '#^[（(](?:前接|後接|續接|接)第.{1,6}冊[）)]$#u';
 
     const NON_SPEAKER_LABELS = [
@@ -128,8 +130,77 @@ class GazetteSpeechParser
      * 回傳 ['會議名稱' => …, '時間' => …, '地點' => …, '主席' => …, '議程' => …, '與會人員' => [['分組' => 答詢官員, '原文' => …, '機關' => …, '職稱' => …, '姓名' => …, '備註' => …], …]]
      * 與會人員的「分組」照公報原文：答詢官員、發言學者專家及機關團體代表，名單內有「一、出席學者專家」小標時用小標，院會的秘書長、副秘書長也在內
      */
+    /**
+     * tika HTML 的圖片（image1.jpg…）對到 unoserver HTML 抽出來的圖片檔（agenda-pic/{檔名}-{md5}.{ext}）。
+     * 兩邊圖片順序一樣，但 unoserver 多了繪圖物件的小 gif、文字也偶有不同（tika 會留下 MERGEFORMAT 之類的欄位碼）。
+     * 做法：連續、中間沒有文字的圖片算一組，組跟組用「前文或後文相同」對齊（LCS），對上的組張數一樣就照順序配；
+     * 夾在兩個對上的組之間、張數也一樣的組照順序配。回傳 [image12.jpg => 'LCIDC01_xxx.doc-{md5}.jpg']
+     */
+    public static function mapImages($tika_html, $lo_html)
+    {
+        $groups = function ($html, $re, $skip_small) {
+            $out = [];
+            $html = preg_replace('#<head\b.*?</head>#s', '', $html);
+            if (!preg_match_all($re, $html, $ms, PREG_OFFSET_CAPTURE)) return $out;
+            // 只比漢字：自動編號（tika 會輸出「1、」，unoserver 不會）、空白、標點兩邊常常不同
+            $norm = fn($s) => preg_replace('#[^\x{3400}-\x{4DBF}\x{4E00}-\x{9FFF}]#u', '', html_entity_decode(strip_tags($s), ENT_QUOTES, 'UTF-8'));
+            $prev_end = 0;
+            foreach ($ms[0] as $i => $m) {
+                $between = $norm(mb_strcut($html, $prev_end, $m[1] - $prev_end));
+                $prev_end = $m[1] + strlen($m[0]);
+                if ($skip_small and preg_match('#width="(\d+)"[^>]*height="(\d+)"#', $m[0], $wh) and ($wh[1] < 100 or $wh[2] < 100)) {
+                    continue;
+                }
+                if (!$out or $between !== '') {
+                    $out[] = ['pre' => mb_substr($norm(mb_strcut($html, max(0, $m[1] - 3000), min(3000, $m[1]))), -10), 'post' => '', 'names' => []];
+                }
+                $g = count($out) - 1;
+                $out[$g]['names'][] = $ms[1][$i][0];
+                $out[$g]['post'] = mb_substr($norm(mb_strcut($html, $prev_end, 3000)), 0, 10);
+            }
+            return $out;
+        };
+        // tika 會把 Word 欄位碼（INCLUDEPICTURE "d:\\...\\頁面_03.jpg" \* MERGEFORMAT、SHAPE \* MERGEFORMAT）留成文字，夾在圖跟圖之間
+        $tika_html = preg_replace('#\b(?:INCLUDEPICTURE|SHAPE|EMBED|LINK)\b[^<]*?MERGEFORMAT#', '', $tika_html);
+        // 分冊排版標記「（後接第二冊）」只有 tika 版有
+        $tika_html = preg_replace('#[（(](?:前接|後接|續接|接)第.{1,6}冊[）)]#u', '', $tika_html);
+        $a = $groups($tika_html, '#<img[^>]*src="embedded:(image\d+\.\w+)"[^>]*>#', false);
+        $b = $groups($lo_html, '#<img[^>]*src="pic://([^"]+)"[^>]*>#', true);
+        $n = count($a); $m = count($b);
+        if (!$n or !$m) return [];
+        $eq = fn($x, $y) => ($x['pre'] !== '' and $x['pre'] === $y['pre']) or ($x['post'] !== '' and $x['post'] === $y['post']);
+        $dp = array_fill(0, $n + 1, array_fill(0, $m + 1, 0));
+        for ($i = $n - 1; $i >= 0; $i --) {
+            for ($j = $m - 1; $j >= 0; $j --) {
+                $dp[$i][$j] = $eq($a[$i], $b[$j]) ? $dp[$i + 1][$j + 1] + 1 : max($dp[$i + 1][$j], $dp[$i][$j + 1]);
+            }
+        }
+        $pairs = [];
+        $i = $j = 0;
+        while ($i < $n and $j < $m) {
+            if ($eq($a[$i], $b[$j])) { $pairs[] = [$i, $j]; $i ++; $j ++; }
+            elseif ($dp[$i + 1][$j] >= $dp[$i][$j + 1]) $i ++;
+            else $j ++;
+        }
+        $map = [];
+        $pair_up = function ($ga, $gb) use (&$map) {
+            if (count($ga['names']) !== count($gb['names'])) return;
+            foreach ($ga['names'] as $k => $name) $map[$name] = $gb['names'][$k];
+        };
+        $pi = $pj = -1;
+        foreach (array_merge($pairs, [[$n, $m]]) as [$ci, $cj]) {
+            if ($ci - $pi === $cj - $pj) {
+                for ($k = 1; $k < $ci - $pi; $k ++) $pair_up($a[$pi + $k], $b[$pj + $k]);
+            }
+            if ($ci < $n) $pair_up($a[$ci], $b[$cj]);
+            [$pi, $pj] = [$ci, $cj];
+        }
+        return $map;
+    }
+
     public static function parseHeader(array $lines)
     {
+        $lines = array_values(array_filter(array_map(fn($l) => trim(preg_replace(self::IMG_MARK, '', $l)), $lines), fn($l) => $l !== ''));
         static $key_re = null;
         if (is_null($key_re)) {
             $alts = [];
@@ -448,6 +519,7 @@ class GazetteSpeechParser
     public static function build($html, $meta)
     {
         // 不解析表決（parseVote 遇到人名對不上會丟例外，表決另有 gazette_vote index）
+        $html = preg_replace('#<img[^>]*src="embedded:(image\d+\.\w+)"[^>]*>#', '〔圖$1〕', $html);
         $ret = GazetteTranscriptParser::parse($html, null, null, false);
         $date = $meta['date'] ?? ($ret->date ?? null);
         $chair_raw = $ret->{'主席'} ?? null;
@@ -593,7 +665,7 @@ class GazetteSpeechParser
                 $in_minutes = false;
                 if ($speaker_title and strpos($speaker_title, '書面') === 0) {
                     $kind = '附件';
-                } elseif ($speaker_role === '主席' and mb_strlen(implode('', $text_lines)) <= 60) {
+                } elseif ($speaker_role === '主席' and mb_strlen(preg_replace(self::IMG_MARK, '', implode('', $text_lines))) <= 60) {
                     $kind = '主席程序';
                 } else {
                     $kind = '發言';
@@ -643,7 +715,7 @@ class GazetteSpeechParser
             $block_kind = $kind;
             foreach ($parts as $part_idx => $text_lines) {
             if (count($parts) > 1) {
-                $kind = mb_strlen(implode('', $text_lines)) <= 60 ? '主席程序' : '發言';
+                $kind = mb_strlen(preg_replace(self::IMG_MARK, '', implode('', $text_lines))) <= 60 ? '主席程序' : '發言';
             }
             $counts[$time_source ?? 'none'] ++;
 
@@ -695,6 +767,25 @@ class GazetteSpeechParser
             $kind = $block_kind;
         }
 
+        // 圖片標記抽成 images（$meta['images']：tika 圖名 → 網址、縮圖、寬高；對不到或太小的圖直接拿掉）
+        $img_stat = ['hit' => 0, 'miss' => 0];
+        foreach ($docs as &$d) {
+            $d['images'] = [];
+            if (strpos($d['text'], '〔圖') === false) continue;
+            preg_match_all(self::IMG_MARK, $d['text'], $ms);
+            foreach ($ms[1] as $name) {
+                if ($img = $meta['images'][$name] ?? null) {
+                    $d['images'][] = $img;
+                    $img_stat['hit'] ++;
+                } else {
+                    $img_stat['miss'] ++;
+                }
+            }
+            $d['text'] = trim(preg_replace("#\n{2,}#", "\n", preg_replace(self::IMG_MARK, '', $d['text'])));
+            $d['chars'] = mb_strlen(preg_replace('#\s#u', '', $d['text']));
+        }
+        unset($d);
+
         // 官員、其他身分的發言者對回名單補機關：先看這份文件的標題區塊，再看同一場其他文件的（$meta['persons']，多天會議的續篇沒有名單）
         $persons = array_merge($header['與會人員'] ?? [], $meta['persons'] ?? []);
         $org_stat = ['list' => 0, 'index' => 0, 'staff' => 0, 'none' => 0];
@@ -726,6 +817,7 @@ class GazetteSpeechParser
         $info = [
             'header' => $header,
             'org' => $org_stat,
+            'img' => $img_stat,
             'title' => $ret->title ?? null,
             'date' => $date,
             'chair' => $chair_name,
