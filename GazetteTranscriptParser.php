@@ -451,7 +451,9 @@ class GazetteTranscriptParser
                     if (is_null($section_no)) {
                         $section_no = $number - 1;
                     }
-                    if ($number == $section_no + 1) {
+                    // 討論事項的議程項目結尾一定是「…案」（可能接句號或括號說明），審查報告內文的「四、建立案件分流機制」這種小標不算
+                    $is_item = ($section != '討論事項') || preg_match('#案[。．]?\s*([（(［\[].*)?$#u', $matches[2]);
+                    if ($number == $section_no + 1 and $is_item) {
                         $section_no = $number;
                         if ($current_block) {
                             $blocks[] = $current_block;
