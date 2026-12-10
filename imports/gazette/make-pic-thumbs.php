@@ -1,16 +1,21 @@
 <?php
 /**
  * 補產生公報圖片縮圖（agenda-pic-thumb/*.jpg）；新抽出的圖片在 LYLib::parseDoc() 寫檔時就會產生。
- *   prefix=LCIDC01_115 php make-pic-thumbs.php   # 只做檔名開頭符合的（例：115 年）
+ *   prefix=LCIDC01_115 php make-pic-thumbs.php   # 只做檔名開頭符合的（例：115 年），多個用逗號分隔
  *   limit=100 php make-pic-thumbs.php
  */
 include(__DIR__ . '/../../init.inc.php');
 
 $dir = __DIR__ . '/agenda-pic';
-$prefix = getenv('prefix') ?: 'LCIDC01_';
+// prefix 可以用逗號分隔多個（平行跑時各分一段，例：prefix=LCIDC01_1156,LCIDC01_1157）
+$prefixes = explode(',', getenv('prefix') ?: 'LCIDC01_');
 $limit = intval(getenv('limit') ?: 0);
 $made = $skipped = $small = 0;
-foreach (glob("{$dir}/" . str_replace(['*', '?', '['], '', $prefix) . '*') as $src) {
+$files = [];
+foreach ($prefixes as $prefix) {
+    $files = array_merge($files, glob("{$dir}/" . str_replace(['*', '?', '['], '', trim($prefix)) . '*') ?: []);
+}
+foreach ($files as $src) {
     $thumb = LYLib::picThumbPath($src);
     if (file_exists($thumb)) {
         $skipped ++;
