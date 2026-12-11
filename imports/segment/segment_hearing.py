@@ -94,7 +94,7 @@ def name_keys(name):
     return {k for k in keys if len(k) >= 2}
 
 
-CALL = re.compile(r'請|邀請|有請')
+CALL = re.compile(r'請|邀請|有請|(?:接下來|下一位|再來)[^。]{0,12}(?:發言|報告)的?(?:是|為)')
 
 
 # ───────────────────────── section 切分 ─────────────────────────
@@ -148,7 +148,10 @@ def sections(ps):
         if p["kind"] == "say" and p["new"] and spk and spk != "主席" and cur["name"] != "（結論）":
             called = next((c for c in reversed(chair_run) if CALL.search(c["text"])), None)
             # 名字要出現在主席「請…」那一句裡才算點名（避免主席開場白恰好提到「陳委員」就被當成點名）
-            hit = bool(called) and any(re.search(r'請[^。？！]{0,50}' + re.escape(k), called["text"]) for k in name_keys(spk))
+            hit = bool(called) and any(re.search(r'請[^。？！]{0,50}' + re.escape(k), called["text"])
+                                       # 「接下來第2位發言的是姚孟昌教授」：沒有「請」字的點名
+                                       or re.search(r'(?:接下來|下一位|再來)[^。]{0,12}(?:發言|報告)的?(?:是|為)[^。？！]{0,20}' + re.escape(k), called["text"])
+                                       for k in name_keys(spk))
             if p["text"].startswith(("（在席位上）", "(在席位上)")):
                 hit = False            # 在席位上的插話，不是被點名上台
             if called and not hit and role(spk, called["text"]) == "official" and GOV_ORG.search(called["text"]) \

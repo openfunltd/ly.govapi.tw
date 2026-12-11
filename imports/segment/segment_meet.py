@@ -238,13 +238,26 @@ def from_budget(r):
 def from_hearing(r, mode="C"):
     import segment_hearing as SH
     sessions = []
+    allsecs = []
     for x in r[mode]:
         secs = []
         for s in x["secs"]:
             refs = [(p["doc"], p["block"]) for p in s["paras"] if p["text"]]
             secs.append({"type": SH.ROLE_ZH.get(s["role"], s["role"]), "name": s["name"], "tags": [], "vote": None,
-                         "unit_kind": unit_kind("公聽會", x["label"], s["role"], s["name"], role=s["role"]), "refs": refs})
+                         "unit_kind": unit_kind("公聽會", x["label"], s["role"], s["name"], role=s["role"]), "refs": refs,
+                         "_chars": {(p["doc"], p["block"]): 0 for p in s["paras"] if p["text"]}})
+            for p in s["paras"]:
+                if p["text"]:
+                    secs[-1]["_chars"][(p["doc"], p["block"])] += len(p["text"])
         sessions.append({"name": x["label"], "kind": x["label"], "tags": [], "note": "", "sections": secs})
+        allsecs += secs
+    # 主席一則發言跨兩段：前一段在這則裡講了一大段（開場白最後一句才點名第一位）→ 這則留在前一段；
+    # 只有「謝謝○○。」這種短句 → 照舊歸下一段（從點名那則開始）
+    for a, b in zip(allsecs, allsecs[1:]):
+        if a["refs"] and len(set(b["refs"])) > 1 and b["refs"][0] == a["refs"][-1] and a["_chars"][a["refs"][-1]] > 100:
+            b["refs"] = [x for x in b["refs"] if x != a["refs"][-1]]
+    for sec in allsecs:
+        del sec["_chars"]
     if r.get("attachments"):
         secs = [{"type": "書面資料", "name": a["name"], "tags": [], "vote": None, "unit_kind": "attachment",
                  # 書面資料的段落（文字、掃描圖）對回公報發言，目錄才點得進去
