@@ -121,11 +121,8 @@ foreach ([
                             'end' => $r[1],
                         ];
                         if (isset($identities[$r[2]])) {
-                            $entry['speaker_name']  = $identities[$r[2]]->label;
-                            $entry['speaker_score'] = $identities[$r[2]]->score;
-                            if (IVodParser::isSessionChair($meet_id, $date, $identities[$r[2]]->person_name)) {
-                                $entry['is_chair'] = true;
-                            }
+                            // 稱呼依會議日期換成當時公報用的（立委入閣等），並帶職稱、機關、主席標記
+                            IVodParser::applyIdentityToSegment($entry, $identities[$r[2]], $meet_id, $date);
                         } elseif (isset($reading_labels[$r[2]])) {
                             // kNN 沒比對到任何身分時的 fallback：內容規則判斷為宣讀人員
                             $entry['speaker_name'] = '宣讀人員';

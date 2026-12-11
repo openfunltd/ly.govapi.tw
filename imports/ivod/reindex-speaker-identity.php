@@ -118,31 +118,18 @@ foreach ($files as $pyann_path) {
     $changed = false;
     foreach ($pyannote_segs as $seg) {
         if (isset($identities[$seg->speaker])) {
-            $new_name    = $identities[$seg->speaker]->label;
-            $new_score   = $identities[$seg->speaker]->score;
-            $new_is_chair = IVodParser::isSessionChair($meet_id, $date, $identities[$seg->speaker]->person_name) ? true : null;
-            if (($seg->speaker_name ?? null) !== $new_name
-                || ($seg->speaker_score ?? null) !== $new_score
-                || ($seg->is_chair ?? null) !== $new_is_chair) {
-                $seg->speaker_name  = $new_name;
-                $seg->speaker_score = $new_score;
-                if ($new_is_chair) {
-                    $seg->is_chair = true;
-                } else {
-                    unset($seg->is_chair);
-                }
-                $changed = true;
-            }
+            // 稱呼依會議日期換成當時公報用的（立委入閣等），並帶職稱、機關、主席標記
+            if (IVodParser::applyIdentityToSegment($seg, $identities[$seg->speaker], $meet_id, $date)) $changed = true;
         } elseif (isset($reading_labels[$seg->speaker])) {
             // kNN 沒比對到任何身分時的 fallback：內容規則判斷為宣讀人員
-            if (($seg->speaker_name ?? null) !== '宣讀人員' || isset($seg->speaker_score) || isset($seg->is_chair)) {
+            if (($seg->speaker_name ?? null) !== '宣讀人員' || isset($seg->speaker_score) || isset($seg->is_chair) || isset($seg->speaker_title) || isset($seg->speaker_org)) {
                 $seg->speaker_name = '宣讀人員';
-                unset($seg->speaker_score, $seg->is_chair);
+                unset($seg->speaker_score, $seg->is_chair, $seg->speaker_title, $seg->speaker_org);
                 $changed = true;
             }
         } elseif (isset($seg->speaker_name)) {
             // 之前（編號對不上時）誤貼的身分，清掉
-            unset($seg->speaker_name, $seg->speaker_score, $seg->is_chair);
+            unset($seg->speaker_name, $seg->speaker_score, $seg->is_chair, $seg->speaker_title, $seg->speaker_org);
             $changed = true;
         }
     }

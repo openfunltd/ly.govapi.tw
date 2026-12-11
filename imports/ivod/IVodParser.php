@@ -349,6 +349,98 @@ class IVodParser
         }
     }
 
+    protected static $_roleCache = [];
+
+    /**
+     * 聲紋比對到的是「人」，但同一人在 speaker_identity 可能有好幾個稱呼（例如立委入閣：
+     * 「洪委員申翰」「洪部長申翰」），聲音一樣，kNN 選到哪個幾乎是隨機的。這裡依會議日期
+     * 查公報發言紀錄：取這個人（限 speaker_identity 有的稱呼）在會議日當天或之前最近一則
+     * 發言的稱呼、職稱、機關；會議早於所有公報紀錄時，改取之後最早的一則。查不到就原樣回傳。
+     *
+     * @return object  identifySpeaker 的結果，label 換成當時的稱呼，另加 title、org（查得到才有）
+     */
+    public static function identityAtDate($identity, $date, $term = 11)
+    {
+        $identity = (object)(array)$identity;
+        $person = $identity->person_name ?? '';
+        $date = substr($date ?? '', 0, 10);
+        if (($identity->role ?? null) === 'reader' || $person === '' || !$date) return $identity;
+
+        $key = "{$term}:{$person}:{$date}";
+        if (!array_key_exists($key, self::$_roleCache)) {
+            self::$_roleCache[$key] = null;
+            try {
+                $labels = [];
+                $r = Elastic::dbQuery('/{prefix}speaker_identity/_search', 'POST', json_encode([
+                    'size' => 20,
+                    'query' => ['bool' => ['filter' => [
+                        ['term' => ['person_name' => $person]],
+                        ['term' => ['term' => $term]],
+                    ]]],
+                    '_source' => ['label', 'role'],
+                ], JSON_UNESCAPED_UNICODE));
+                foreach ($r->hits->hits ?? [] as $hit) {
+                    if (($hit->_source->role ?? null) !== 'reader') $labels[] = $hit->_source->label;
+                }
+                if ($labels) {
+                    foreach ([['lte', 'desc'], ['gt', 'asc']] as [$op, $order]) {
+                        $r = Elastic::dbQuery('/{prefix}speech/_search', 'POST', json_encode([
+                            'size' => 1,
+                            'query' => ['bool' => ['filter' => [
+                                ['terms' => ['speaker_raw' => $labels]],
+                                ['range' => ['date' => [$op => $date]]],
+                            ]]],
+                            'sort' => [['date' => $order]],
+                            '_source' => ['speaker_raw', 'speaker_title', 'speaker_org'],
+                        ], JSON_UNESCAPED_UNICODE));
+                        if ($hit = $r->hits->hits[0] ?? null) {
+                            self::$_roleCache[$key] = $hit->_source;
+                            break;
+                        }
+                    }
+                }
+            } catch (Exception $e) {
+                error_log("identityAtDate error: " . $e->getMessage());
+            }
+        }
+        if ($src = self::$_roleCache[$key]) {
+            $identity->label = $src->speaker_raw;
+            if (!empty($src->speaker_title)) $identity->title = $src->speaker_title;
+            if (!empty($src->speaker_org)) $identity->org = $src->speaker_org;
+        }
+        return $identity;
+    }
+
+    /**
+     * 把比對到的身分寫進一個 transcript.pyannote segment（陣列或物件皆可）：speaker_name 用
+     * identityAtDate 依會議日期換成當時的稱呼，並帶 speaker_title／speaker_org；主席另加 is_chair。
+     * 回傳是否有變動。import-ivod／reindex／recompute 三條路徑共用，避免規則分岔。
+     */
+    public static function applyIdentityToSegment(&$seg, $identity, $meet_id, $date)
+    {
+        $id = self::identityAtDate($identity, $date);
+        $new = [
+            'speaker_name'  => $id->label,
+            'speaker_score' => $id->score ?? null,
+            'speaker_title' => $id->title ?? null,
+            'speaker_org'   => $id->org ?? null,
+            'is_chair'      => self::isSessionChair($meet_id, $date, $id->person_name ?? '') ? true : null,
+        ];
+        $is_obj = is_object($seg);
+        $changed = false;
+        foreach ($new as $k => $val) {
+            $old = $is_obj ? ($seg->$k ?? null) : ($seg[$k] ?? null);
+            if ($old === $val) continue;
+            $changed = true;
+            if ($val === null) {
+                if ($is_obj) unset($seg->$k); else unset($seg[$k]);
+            } else {
+                if ($is_obj) $seg->$k = $val; else $seg[$k] = $val;
+            }
+        }
+        return $changed;
+    }
+
     protected static $_chairIndex = null;
 
     /**
