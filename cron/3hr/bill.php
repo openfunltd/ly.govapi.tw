@@ -25,6 +25,7 @@ if (true) { //!file_exists($target_jsonl)) {
 foreach ([
     'crawl-lis-progress.php',
     'check-lis-progress.php',
+    'crawl-third-reading-dispatch.php', // 三讀後咨請總統公布的發文，要在匯入議案前跑
     'check-updated-bill.php',
     'crawl-entry.php',
     'crawl-doc.php',

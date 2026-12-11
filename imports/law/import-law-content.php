@@ -651,6 +651,132 @@ class Exporter
         return $ret;
     }
 
+    protected static $_dispatch_version = []; // 發文編號 => [version_id, ...]
+    protected static $_dispatch_laws = []; // 發文編號 => [law_id, ...]
+
+    /**
+     * 從標題找出提到的法律（較長的法名先比，比到就從標題拿掉，避免「中華民國刑法施行法」也算到「中華民國刑法」）
+     */
+    protected static function lawsInTitle($title, $candidates, $law_titles)
+    {
+        $candidates = array_values(array_filter($candidates, fn($l) => isset($law_titles[$l])));
+        usort($candidates, fn($a, $b) => mb_strlen($law_titles[$b]) <=> mb_strlen($law_titles[$a]));
+        $ret = [];
+        foreach ($candidates as $law_id) {
+            if (mb_strpos($title, $law_titles[$law_id]) !== false) {
+                $ret[] = $law_id;
+                $title = str_replace($law_titles[$law_id], '', $title);
+            }
+        }
+        return $ret;
+    }
+
+    /**
+     * 咨請公布的發文對到法律版本：
+     * 1. 法律：關聯議案（bill-data 的 laws），只留標題（「修正○○法…，咨請公布」）有提到的；
+     *    沒有 bill-data 或都沒提到時，改用標題比對全部法律名稱。
+     * 2. 版本：關聯議案「議案流程」的三讀日期剛好是該法律的版本日期，就用那個版本；
+     *    否則取發文日期當天或之前、60 天內最近的版本。
+     *    還是找不到就不寫（三讀了但沒公布的，例如不副署未公布，法律系統不會有版本，只會留在議案上）。
+     * 3. 覆議後「再咨請公布」的發文，跟著原本那次咨請公布的版本。
+     * @return array version_id => [dispatch, ...]
+     */
+    public static function mapThirdReadingDispatches($law_titles, $law_version_dates)
+    {
+        $bill_dir = __DIR__ . '/../bill/bill-data';
+        $ret = [];
+        $stat = ['三讀日期' => 0, '最近版本' => 0, '再咨請' => 0, 'no_law' => 0, 'no_version' => 0];
+        $list = BillParser::getThirdReadingDispatchList();
+        $by_date = []; // 發文日期 => [dispatch]
+        foreach ($list as $d) {
+            $by_date[$d['發文日期']][] = $d;
+        }
+        foreach ($list as $d) {
+            if (preg_match('#本院於(\d+)年(\d+)月(\d+)日咨請公布.*再咨請#u', $d['標題'], $m)) {
+                continue; // 後面處理
+            }
+            $laws = [];
+            $third_dates = [];
+            foreach ($d['關聯議案'] as $billNo) {
+                $path = "{$bill_dir}/{$billNo}.json.gz";
+                if (!file_exists($path)) {
+                    continue;
+                }
+                $bill = json_decode(gzdecode(file_get_contents($path)));
+                foreach ($bill->laws ?? [] as $law_id) {
+                    $laws[$law_id] = true;
+                }
+                foreach ($bill->議案流程 ?? [] as $flow) {
+                    if ($flow->狀態 == '三讀') {
+                        foreach ($flow->日期 ?? [] as $date) {
+                            $third_dates[$date] = true;
+                        }
+                    }
+                }
+            }
+            $laws = self::lawsInTitle($d['標題'], array_keys($laws), $law_titles);
+            if (!$laws) {
+                $laws = self::lawsInTitle($d['標題'], array_keys($law_titles), $law_titles);
+                $laws = array_slice($laws, 0, 1);
+            }
+            if (!$laws) {
+                $stat['no_law']++; // 預算案等沒有法律版本
+                continue;
+            }
+            self::$_dispatch_laws[$d['發文編號']] = $laws;
+            foreach ($laws as $law_id) {
+                $hit = null;
+                foreach (array_keys($third_dates) as $date) {
+                    if ($date <= $d['發文日期'] and isset($law_version_dates[$law_id][$date])) {
+                        $hit = $law_version_dates[$law_id][$date];
+                    }
+                }
+                if ($hit) {
+                    $stat['三讀日期']++;
+                } else {
+                    $best = null;
+                    foreach ($law_version_dates[$law_id] ?? [] as $date => $version_id) {
+                        if ($date <= $d['發文日期'] and $date >= date('Y-m-d', strtotime($d['發文日期'] . ' -60 days'))
+                            and (!$best or $date > $best[0])) {
+                            $best = [$date, $version_id];
+                        }
+                    }
+                    if ($best) {
+                        $hit = $best[1];
+                        $stat['最近版本']++;
+                    }
+                }
+                if (!$hit) {
+                    $stat['no_version']++;
+                    continue;
+                }
+                $ret[$hit][] = $d;
+                self::$_dispatch_version[$d['發文編號']][] = $hit;
+            }
+        }
+        // 覆議後再咨請公布：「本院於114年11月18日咨請公布之修正財政收支劃分法部分條文，再咨請公布」
+        foreach ($list as $d) {
+            if (!preg_match('#本院於(\d+)年(\d+)月(\d+)日咨請公布.*再咨請#u', $d['標題'], $m)) {
+                continue;
+            }
+            $orig_date = sprintf('%04d-%02d-%02d', $m[1] + 1911, $m[2], $m[3]);
+            foreach ($by_date[$orig_date] ?? [] as $orig) {
+                $laws = self::$_dispatch_laws[$orig['發文編號']] ?? [];
+                if (!self::lawsInTitle($d['標題'], $laws, $law_titles)) {
+                    continue;
+                }
+                self::$_dispatch_laws[$d['發文編號']] = $laws;
+                self::$_dispatch_version[$d['發文編號']] = self::$_dispatch_version[$orig['發文編號']] ?? [];
+                foreach (self::$_dispatch_version[$orig['發文編號']] ?? [] as $version_id) {
+                    $ret[$version_id][] = $d;
+                }
+                $stat['再咨請']++;
+            }
+        }
+        error_log('咨請公布對到法律版本：' . json_encode($stat, JSON_UNESCAPED_UNICODE));
+        return $ret;
+    }
+
     public function main()
     {
         self::loadLCEW();
@@ -658,11 +784,20 @@ class Exporter
         $fp = fopen(__DIR__ . '/law-data/laws-versions.csv', 'r');
         fgetcsv($fp);
         $law_latest_versions = [];
+        $law_titles = [];
+        $law_version_dates = [];
         while ($rows = fgetcsv($fp)) {
             list($id, $title, $versions, $types) = $rows;
             $law_latest_versions[$id] = $versions;
+            $law_titles[$id] = $title;
+            try {
+                $da = LawLib::getVersionIdFromString(explode(';', $versions)[0], $id);
+                $law_version_dates[$id][$da['date']] = "{$id}:{$da['date']}-{$da['action']}";
+            } catch (Exception $e) {
+            }
         }
         fclose($fp);
+        $dispatch_by_version = self::mapThirdReadingDispatches($law_titles, $law_version_dates);
 
         $fp = fopen(__DIR__ . '/law-data/laws-versions.csv', 'r');
         fgetcsv($fp);
@@ -715,6 +850,27 @@ class Exporter
             }
             if ($obj->committees ?? false) {
                 $law_version_data['committees'] = $obj->committees;
+            }
+            // 三讀後咨請總統公布（議事網「最新三讀通過」，見 imports/bill/crawl-third-reading-dispatch.php），依日期接在三讀之後
+            $extra = [];
+            foreach ($dispatch_by_version[$version_id] ?? [] as $d) {
+                $h = [
+                    '進度' => '咨請公布',
+                    '會議日期' => $d['發文日期'],
+                    '發文字號' => $d['發文字號'],
+                    '網址' => $d['網址'],
+                ];
+                if ($d['公布狀態']) {
+                    $h['公布狀態'] = implode('、', $d['公布狀態']);
+                }
+                if ($d['三讀通過條文']) {
+                    $h['三讀通過條文'] = $d['三讀通過條文'][0];
+                }
+                $extra[] = $h;
+            }
+            usort($extra, fn($a, $b) => $a['會議日期'] <=> $b['會議日期']);
+            foreach ($extra as $h) {
+                $law_version_data['history'][] = (object)$h;
             }
             Elastic::dbBulkInsert('law_version', $version_id, $law_version_data);
 

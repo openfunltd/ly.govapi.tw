@@ -1496,7 +1496,50 @@ class BillParser
             ];
         }
 
+        // 三讀後立法院發文咨請總統公布（imports/bill/crawl-third-reading-dispatch.php 抓的議事網「最新三讀通過」）
+        foreach (self::getThirdReadingDispatches($billNo) as $d) {
+            $flow = [
+                '日期' => [$d['發文日期']],
+                '狀態' => '咨請公布',
+                '院會/委員會' => '議事處',
+                '發文字號' => $d['發文字號'],
+                '網址' => $d['網址'],
+            ];
+            if ($d['公布狀態']) {
+                $flow['公布狀態'] = implode('、', $d['公布狀態']);
+            }
+            $values->{'議案流程'}[] = $flow;
+        }
+
         return $values;
+    }
+
+    protected static $_dispatch_by_bill = null;
+
+    /**
+     * 某議案的「咨請公布」發文紀錄（cache/ppg-third-reading-dispatch.json，依發文日期排序）
+     * 也供 import-law-content.php 以 getThirdReadingDispatchList() 取全部清單對到法律版本
+     */
+    public static function getThirdReadingDispatches($billNo)
+    {
+        if (is_null(self::$_dispatch_by_bill)) {
+            self::$_dispatch_by_bill = [];
+            foreach (self::getThirdReadingDispatchList() as $d) {
+                foreach ($d['關聯議案'] as $no) {
+                    self::$_dispatch_by_bill[$no][] = $d;
+                }
+            }
+        }
+        return self::$_dispatch_by_bill[$billNo] ?? [];
+    }
+
+    public static function getThirdReadingDispatchList()
+    {
+        $path = __DIR__ . '/cache/ppg-third-reading-dispatch.json';
+        $list = file_exists($path) ? (json_decode(file_get_contents($path), true) ?: []) : [];
+        $list = array_values(array_filter($list, fn($d) => !empty($d['發文日期'])));
+        usort($list, fn($a, $b) => strcmp($a['發文日期'], $b['發文日期']));
+        return $list;
     }
 
     public static function linkToLawContent($data)
