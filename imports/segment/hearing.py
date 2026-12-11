@@ -25,7 +25,9 @@ def fetch(url, tries=6):
     os.makedirs(CACHE, exist_ok=True)
     q = quote(url.replace(API, ""), safe="/?&=,")
     key = os.path.join(CACHE, re.sub(r'[^A-Za-z0-9_.-]', '_', q) + ".json")
-    if os.path.exists(key):
+    # 列表（公聽會清單、公報目錄）會隨新會議、新公報增加，快取一天就重抓；單筆資料沿用永久快取
+    is_list = re.match(r'/(meets|gazette_agendas)\?', q)
+    if os.path.exists(key) and not (is_list and time.time() - os.path.getmtime(key) > 86400):
         return json.load(open(key))
     for a in range(tries):
         wait = 2.0 - (time.time() - _last[0])
@@ -240,6 +242,7 @@ def link_gazette(ms, ga):
     for g in gh:
         for d in g.get("會議日期") or []:
             bydate[d].append(g)
+    undated = [g for g in gh if not g.get("會議日期")]
     out = {}
     for m in ms:
         r = m["會議資料"][0]
@@ -263,6 +266,18 @@ def link_gazette(ms, ga):
             how = "日期+委員會"
             if len(hit) != 1:
                 hit = []
+        if not hit and m.get("委員會代號:str"):
+            # 公報目錄沒有會議日期的公聽會（實測修憲委員會公聽會全部沒有）：
+            # 同屆 + 主辦委員會名稱 + 「第N場」都要對上，且只有一則
+            sn = re.search(r'第\s*(\d+)\s*場', r.get("會議名稱") or "")
+            if sn:
+                com = [c.replace("委員會", "") for c in m["委員會代號:str"]]
+                hit = [g for g in undated if g.get("屆") == m.get("屆")
+                       and all(c in g["案由"] for c in com)
+                       and re.search(rf'第\s*{sn.group(1)}\s*場', g["案由"])]
+                how = "屆+委員會+場次（公報無日期）"
+                if len(hit) != 1:
+                    hit = []
         if hit:
             out[m["會議代碼"]] = {"docs": [i for g in hit for i in doc_ids_of(g)], "how": how,
                                  "gazette": [g["公報議程編號"] for g in hit]}
