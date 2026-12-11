@@ -777,6 +777,155 @@ class Exporter
         return $ret;
     }
 
+    /**
+     * 行政院移請覆議對到法律版本（要先跑 mapThirdReadingDispatches）。
+     * 一次覆議在議案系統裡通常有三筆「覆議案」：行政院函、總統核可移請覆議的函、審查報告，都沒有法律編號，
+     * 所以用標題「本院三讀通過修正「○○法」…」抽法律名稱，同一天提出的算同一次覆議。
+     * 覆議的是某一次咨請公布：有「再咨請公布」發文的，用它寫的原咨請日期；
+     * 否則取覆議提出日之前、該法律最近一次的咨請公布。版本跟著那次咨請公布（沒有版本的就不寫）。
+     * 表決日期取審查報告排入院會的日期；結果看議案流程（維持原決議）或再咨請公布的發文（「本院原決議予以維持」）。
+     * 預算案的覆議沒有法律版本，不在這裡處理。
+     * @return array version_id => [歷程, ...]
+     */
+    public static function mapReconsiderations($law_titles, $law_version_dates)
+    {
+        $obj = Elastic::dbQuery("/{prefix}bill/_search", 'GET', json_encode([
+            'query' => ['term' => ['議案類別.keyword' => '覆議案']],
+            'size' => 1000,
+        ]));
+        $title_to_id = [];
+        foreach ($law_titles as $law_id => $title) {
+            $title_to_id[$title] = $law_id;
+        }
+        $all_law_ids = array_keys($law_titles);
+        // 同一次覆議：提到同一部法律、30 天內的覆議案（審查報告常比行政院函晚一週）
+        $bills = [];
+        foreach ($obj->hits->hits ?? [] as $hit) {
+            $bill = $hit->_source;
+            $date = $bill->first_time ?? null;
+            $date = $date ? date('Y-m-d', strtotime($date)) : ($bill->議案流程[0]->日期[0] ?? null);
+            if (!$date) {
+                continue;
+            }
+            // 行政院函和審查報告的法名有「」，總統核可移請覆議的函沒有，都用法名比對
+            $bills[] = [$date, $bill, self::lawsInTitle($bill->議案名稱, $all_law_ids, $law_titles)];
+        }
+        usort($bills, fn($a, $b) => strcmp($a[0], $b[0]));
+        $events = []; // [[date, [bill...], [law_id...]], ...]
+        foreach ($bills as [$date, $bill, $bill_laws]) {
+            // 一筆議案可能同時提到兩次先前分開的覆議（職權法、刑法各一函，總統府函兩部一起），就合併
+            $new = [$date, [$bill], $bill_laws];
+            foreach ($events as $idx => $event) {
+                if (array_intersect($event[2], $bill_laws) and strtotime($date) - strtotime($event[0]) <= 30 * 86400) {
+                    $new = [
+                        min($new[0], $event[0]),
+                        array_merge($event[1], $new[1]),
+                        array_values(array_unique(array_merge($event[2], $new[2]))),
+                    ];
+                    unset($events[$idx]);
+                }
+            }
+            $events[] = $new;
+        }
+
+        $dispatches = BillParser::getThirdReadingDispatchList();
+        $ret = [];
+        $stat = ['matched' => 0, 'no_law' => 0, 'no_dispatch' => 0, 'no_version' => 0];
+        foreach ($events as [$date, $bills, $event_laws]) {
+            $laws = []; // law_id => 覆議條文
+            $billNos = [];
+            $vote = null;
+            $result = null;
+            foreach ($bills as $bill) {
+                $billNos[] = $bill->billNo;
+                foreach ($event_laws as $law_id) {
+                    $laws[$law_id] = $laws[$law_id] ?? null;
+                }
+                // 「修正「○○法」部分條文，其中第八條、第十六條之一及第三十條條文，經研議…」只覆議部分條文
+                preg_match_all('#「([^」]+)」([^「]*)#u', $bill->議案名稱, $matches, PREG_SET_ORDER);
+                foreach ($matches as $m) {
+                    if (isset($title_to_id[$m[1]]) and preg_match('#^[^「]*?其中(第.+?)(條文)?，#u', $m[2], $mm)) {
+                        $laws[$title_to_id[$m[1]]] = $mm[1];
+                    }
+                }
+                foreach ($bill->議案流程 ?? [] as $flow) {
+                    if (in_array($flow->狀態, ['維持原決議', '原決議失效'])) {
+                        $result = $flow->狀態;
+                    }
+                    if ($bill->提案來源 == '審查報告' and ($flow->{'院會/委員會'} ?? '') == '院會' and ($flow->會議代碼 ?? false)) {
+                        $vote = ['日期' => $flow->日期[0], '會議代碼' => $flow->會議代碼];
+                    }
+                }
+            }
+            if (!$laws) {
+                $stat['no_law']++;
+                continue;
+            }
+            sort($billNos);
+
+            // 再咨請公布的發文（關聯議案就是這次的覆議案）
+            $redispatch = null;
+            foreach ($dispatches as $d) {
+                if (array_intersect($d['關聯議案'], $billNos) and preg_match('#再咨請#u', $d['標題'])) {
+                    $redispatch = $d;
+                    if (strpos($d['標題'], '原決議予以維持') !== false) {
+                        $result = '維持原決議';
+                    }
+                }
+            }
+
+            foreach ($laws as $law_id => $articles) {
+                // 找被覆議的那次咨請公布
+                $orig = null;
+                if ($redispatch and preg_match('#本院於(\d+)年(\d+)月(\d+)日咨請公布#u', $redispatch['標題'], $m)) {
+                    $orig_date = sprintf('%04d-%02d-%02d', $m[1] + 1911, $m[2], $m[3]);
+                    foreach ($dispatches as $d) {
+                        if ($d['發文日期'] == $orig_date and in_array($law_id, self::$_dispatch_laws[$d['發文編號']] ?? [])) {
+                            $orig = $d;
+                        }
+                    }
+                }
+                if (!$orig) {
+                    foreach ($dispatches as $d) { // 依發文日期排序，留下最後一筆
+                        if ($d['發文日期'] <= $date and !preg_match('#再咨請#u', $d['標題'])
+                            and in_array($law_id, self::$_dispatch_laws[$d['發文編號']] ?? [])) {
+                            $orig = $d;
+                        }
+                    }
+                }
+                if (!$orig) {
+                    $stat['no_dispatch']++;
+                    continue;
+                }
+                $versions = array_filter(self::$_dispatch_version[$orig['發文編號']] ?? [], fn($v) => strpos($v, "{$law_id}:") === 0);
+                if (!$versions) {
+                    $stat['no_version']++;
+                    continue;
+                }
+                $h = [
+                    '進度' => '覆議',
+                    '會議日期' => $date,
+                    '覆議範圍' => $articles ?: '全案',
+                    '被覆議發文字號' => $orig['發文字號'],
+                    '關係文書' => array_map(fn($no) => ['billNo' => $no, '類型' => '覆議案'], $billNos),
+                ];
+                if ($vote) {
+                    $h['表決日期'] = $vote['日期'];
+                    $h['會議代碼'] = $vote['會議代碼'];
+                }
+                if ($result) {
+                    $h['覆議結果'] = $result;
+                }
+                foreach ($versions as $version_id) {
+                    $ret[$version_id][] = $h;
+                }
+                $stat['matched']++;
+            }
+        }
+        error_log('覆議對到法律版本：' . json_encode($stat, JSON_UNESCAPED_UNICODE));
+        return $ret;
+    }
+
     public function main()
     {
         self::loadLCEW();
@@ -798,6 +947,7 @@ class Exporter
         }
         fclose($fp);
         $dispatch_by_version = self::mapThirdReadingDispatches($law_titles, $law_version_dates);
+        $reconsider_by_version = self::mapReconsiderations($law_titles, $law_version_dates);
 
         $fp = fopen(__DIR__ . '/law-data/laws-versions.csv', 'r');
         fgetcsv($fp);
@@ -851,7 +1001,8 @@ class Exporter
             if ($obj->committees ?? false) {
                 $law_version_data['committees'] = $obj->committees;
             }
-            // 三讀後咨請總統公布（議事網「最新三讀通過」，見 imports/bill/crawl-third-reading-dispatch.php），依日期接在三讀之後
+            // 三讀後咨請總統公布（議事網「最新三讀通過」，見 imports/bill/crawl-third-reading-dispatch.php）
+            // 和行政院移請覆議，依日期接在三讀之後（同一天的話覆議在前，覆議後才再咨請公布）
             $extra = [];
             foreach ($dispatch_by_version[$version_id] ?? [] as $d) {
                 $h = [
@@ -868,7 +1019,10 @@ class Exporter
                 }
                 $extra[] = $h;
             }
-            usort($extra, fn($a, $b) => $a['會議日期'] <=> $b['會議日期']);
+            foreach ($reconsider_by_version[$version_id] ?? [] as $h) {
+                $extra[] = $h;
+            }
+            usort($extra, fn($a, $b) => [$a['會議日期'], $a['進度'] != '覆議'] <=> [$b['會議日期'], $b['進度'] != '覆議']);
             foreach ($extra as $h) {
                 $law_version_data['history'][] = (object)$h;
             }
