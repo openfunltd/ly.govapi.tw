@@ -128,12 +128,14 @@ def sections(ps):
     for p in ps:
         if p["kind"] in ("written",):
             if p["new"]:
-                atts.append({"name": p["speaker"], "doc": p["doc"], "i": p["i"], "paras": 0})
+                atts.append({"name": p["speaker"], "doc": p["doc"], "i": p["i"], "paras": 0, "blocks": []})
             if atts:
                 atts[-1]["paras"] += 1
+                atts[-1]["blocks"].append(p.get("block"))
             continue
         if p["kind"] == "image" and atts and p["speaker"] == atts[-1]["name"]:
             atts[-1]["paras"] += 1
+            atts[-1]["blocks"].append(p.get("block"))
             continue
         spk = p["speaker"]
         if spk == "主席" and p["kind"] == "say":

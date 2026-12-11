@@ -247,7 +247,9 @@ def from_hearing(r, mode="C"):
         sessions.append({"name": x["label"], "kind": x["label"], "tags": [], "note": "", "sections": secs})
     if r.get("attachments"):
         secs = [{"type": "書面資料", "name": a["name"], "tags": [], "vote": None, "unit_kind": "attachment",
-                 "refs": [(a["doc"], None)]} for a in r["attachments"]]
+                 # 書面資料的段落（文字、掃描圖）對回公報發言，目錄才點得進去
+                 "refs": [(a["doc"], b) for b in a.get("blocks") or [] if b is not None] or [(a["doc"], None)]}
+                for a in r["attachments"]]
         sessions.append({"name": "書面資料", "kind": "attachment", "tags": [], "note": "", "sections": secs})
     return "公聽會", sessions, {"docs": r.get("docs"), "note": r.get("note")}
 
