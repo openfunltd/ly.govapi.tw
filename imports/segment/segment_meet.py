@@ -25,6 +25,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
 import lyapi_es
+import local_meet
 
 if not os.environ.get("OPENFUN_TOKEN"):
     os.environ["OPENFUN_TOKEN"] = lyapi_es.config()["token"]
@@ -70,6 +71,10 @@ def _wrap_fetch(mod):
             d = local_parsed(m.group(1))
             if d is not None:
                 return d
+        # 會議資料（/meet/{id}、/meets?會議種類=…&屆=…）讀本機 imports/meet/meet-data，不打 API、不進 .cache（見 local_meet.py）
+        d = local_meet.from_url(url)
+        if d is not None:
+            return d
         return orig(url, tries)
     fetch._local_parsed = True
     mod.fetch = fetch
