@@ -6,13 +6,19 @@
   本檔在 segment-state/{meet_id}.json 記上次切分時用到的文件 md5 與 segment_meet.VERSION。
   任一文件 md5 變了、版本變了、或這場還沒切過，就重跑；切不了的（會議種類沒有切分器、委員會非預算日）
   也記下來（status=skipped＋原因），版本不變就不再試。
+  切出 0 段的記 status=empty，一天最多重試一次（切分器讀到的會議資料可能還沒有公報發言紀錄）。
+
+快取
+  切分器的 fetch() 把 API 回應永久存在 .cache/。清單查詢（/meets?、/gazette_agendas? 等）會隨新會議、新公報變動，
+  永久快取會讓新會議一直讀到舊清單（院會-11-6-6 的公報發言紀錄在 11-24 的院會清單裡還是 0 筆，切出 0 段）。
+  所以每輪開跑前清掉超過 3 小時的清單快取，以及這一輪要切的會議的 /meet/{id} 快取。
 
 環境變數
   limit=N        這一輪最多處理幾場（預設 30；切分器抓 API 有節流，一場幾秒到兩分鐘）
   only_meet=…    只跑這場（忽略狀態）
   dry=1          只列出要跑的，不跑
 """
-import datetime, glob, json, os, sys
+import datetime, glob, json, os, re, sys, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -63,9 +69,34 @@ def save_state(meet_id, state):
         json.dump(state, f, ensure_ascii=False)
 
 
+LIST_CACHE = ("_meets_", "_gazette_agendas_", "_ivods_", "_legislators_")
+LIST_TTL = 3 * 3600
+
+
+def purge_cache(meet_ids):
+    """清掉過期的清單快取與這一輪要切的會議的 /meet/{id} 快取，切分器就會重抓。"""
+    import plenary as PL
+    now = time.time()
+    n = 0
+    for f in glob.glob(os.path.join(PL.CACHE, "_*.json")):
+        b = os.path.basename(f)
+        if b.startswith(LIST_CACHE) and now - os.path.getmtime(f) > LIST_TTL:
+            os.remove(f)
+            n += 1
+    for mid in meet_ids:
+        url = f"{PL.API}/meet/{mid}"
+        f = os.path.join(PL.CACHE, re.sub(r'[^A-Za-z0-9_.-]', '_', url.replace(PL.API, "")) + ".json")
+        if os.path.exists(f):
+            os.remove(f)
+            n += 1
+    return n
+
+
 def needs_run(meet_id, docs, state, imported_at=None):
     if not state:
         return "新會議"
+    if state.get("status") == "empty" and time.time() - _ts(state.get("at")) > 86400:
+        return "上次切出 0 段"
     if state.get("version") != SM.VERSION:
         return f"版本 {state.get('version')} → {SM.VERSION}"
     if state.get("docs") != docs:
@@ -98,6 +129,8 @@ def main():
             print(f"  {meet_id}: {why}（{len(docs)} 份文件）")
         return
     lyapi_es.ensure_index(SM.INDEX, SM.MAPPINGS)
+    if todo:
+        print(f"清掉 {purge_cache([t[0] for t in todo[:limit]])} 個過期快取")
     done = 0
     for meet_id, docs, why in todo:
         if done >= limit:
@@ -121,7 +154,7 @@ def main():
         errs = lyapi_es.bulk(SM.INDEX, out["sections"], refresh=True)
         print(f"{why}: {SM.summarize(out)}" + (f"，ES 錯誤 {errs}" if errs else ""))
         if not errs:
-            save_state(meet_id, {"version": SM.VERSION, "docs": docs, "status": "ok", "sections": len(out["sections"]), "at": now})
+            save_state(meet_id, {"version": SM.VERSION, "docs": docs, "status": "ok" if out["sections"] else "empty", "sections": len(out["sections"]), "at": now})
         done += 1
     print(f"done: {done} 場")
 
