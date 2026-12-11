@@ -26,6 +26,8 @@ foreach ([
     'crawl-lis-progress.php',
     'check-lis-progress.php',
     'crawl-third-reading-dispatch.php', // 三讀後咨請總統公布的發文，要在匯入議案前跑
+    '../law/crawl-president-orders.php', // 歐噴資料庫的總統令
+    'map-post-third-reading.php', // 咨請公布、覆議、總統公布對到議案和法律版本
     'check-updated-bill.php',
     'crawl-entry.php',
     'crawl-doc.php',
