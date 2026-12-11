@@ -3,9 +3,49 @@
 include(__DIR__ . '/../../init.inc.php');
 include(__DIR__ . '/../../imports/Importer.php');
 
-$target_jsonl = $_SERVER['argv'][1] ?? null;
+// 用法：php import-bill.php [--all] {bill-list.jsonl}
+// 預設只重匯有變動的議案（判斷規則見下面 needReimport()）；BillParser 改版後要全部重匯就加 --all
+$args = array_slice($_SERVER['argv'], 1);
+$all = in_array('--all', $args);
+$args = array_values(array_diff($args, ['--all']));
+$target_jsonl = $args[0] ?? null;
 if (is_null($target_jsonl) or !file_exists($target_jsonl)) {
     throw new Exception("{$target_jsonl} not found");
+}
+
+/**
+ * 要不要重新產生這件議案的 bill-data。
+ *
+ * bill-data 寫入後會把修改時間設成來源（議案頁 HTML、關係文書解析結果）裡最新的修改時間，
+ * 所以 bill-data 修改時間 < 來源修改時間 = 來源有更新。用修改時間而不是存取時間，是因為讀檔會改到存取時間
+ * （check-updated-bill.php 等步驟每輪都會讀 bill-data）。
+ *
+ * 其他輸入來源的處理：
+ * - 國會圖書館 LIS 三讀、黨團協商新會議：check-updated-bill.php 刪掉 bill-html 逼它重抓，重抓後修改時間就會比較新
+ * - 咨請公布、覆議、總統公布：map-post-third-reading.php 把有變動的議案 bill-data 修改時間歸零
+ * - 議案流程的會議代碼（依日期查 v2 /meets）：會議資料可能晚到，最近 60 天內有流程還沒對到會議代碼的就每輪重匯
+ * - 法律名稱、法律條文對應、關聯議案的附件、委員資料：變動少，不追蹤；需要時用 --all
+ */
+function needReimport($bill_data_path, $mtime)
+{
+    if (!file_exists($bill_data_path)) {
+        return true;
+    }
+    clearstatcache(true, $bill_data_path);
+    if (filemtime($bill_data_path) < $mtime) {
+        return true;
+    }
+    $data = json_decode(gzdecode(file_get_contents($bill_data_path)));
+    $since = date('Y-m-d', strtotime('-60 days'));
+    foreach ($data->議案流程 ?? [] as $flow) {
+        // 院會/委員會 是「院會」或委員會全名；議事處（咨請公布）、總統府（總統公布）本來就沒有會議代碼
+        $place = $flow->{'院會/委員會'} ?? '';
+        if (!($flow->會議代碼 ?? false) and $place and !in_array($place, ['議事處', '總統府'])
+            and ($flow->日期[0] ?? '') >= $since) {
+            return true;
+        }
+    }
+    return false;
 }
 
 
@@ -53,8 +93,8 @@ foreach ($list as $idx => $v) {
             $mtime = max($mtime, filemtime($f));
         }
     }
-    if (file_exists($bill_data_path) and fileatime($bill_data_path) >= $mtime) {
-        //continue;
+    if (!$all and !needReimport($bill_data_path, $mtime)) {
+        continue;
     }
 
     error_log($idx . ' ' . $billNo);
