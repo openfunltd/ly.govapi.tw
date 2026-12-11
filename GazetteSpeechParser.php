@@ -821,7 +821,9 @@ class GazetteSpeechParser
                 and !preg_match('#表決結果|記名表決|贊成者|反對者|棄權者|表決時間|表決議題#u', implode("\n", $lines))) {
                 // 提案人／連署人／主旨／(一)… 這類文件欄位：整段是附件（議事錄裡的就還是議事錄），文字原樣保留
                 $kind = $in_minutes ? '議事錄' : '附件';
-            } elseif (preg_match('#^([^：]{1,25})：(.*)$#us', $first, $m) and array_key_exists($m[1], $persons)) {
+            } elseif (preg_match('#^([^：]{1,25})：(.*)$#us', $first, $m) and (array_key_exists($m[1], $persons)
+                // 「副教授仉桂美書面資料：」的粗體標籤在 tika 裡帶換行（<b>…：\n</b>），persons 的 key 對不上；書面資料一律當成標籤
+                or preg_match('#書面(?:資料|意見|報告|質詢)$#u', $m[1]))) {
                 $speaker_raw = $m[1];
                 [$speaker_name, $speaker_role, $speaker_title] = self::normalizeSpeaker($speaker_raw, $chair_name, $meta['term'] ?? null);
                 $body = $m[2];
