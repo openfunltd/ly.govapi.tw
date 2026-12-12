@@ -66,3 +66,5 @@ imports/segment/meet-section
 imports/segment/data/expected
 imports/segment/segment-state
 imports/segment/.run-segment.lock
+imports/segment/.venv
+imports/segment/asr-section
