@@ -31,6 +31,8 @@ while ($rows = fgetcsv($fp)) {
 }
 fclose($fp);
 
+$ocr_versions = json_decode(@file_get_contents(__DIR__ . '/../../cache/law-ocr-versions.json'), true) ?: [];
+
 $target = __DIR__ . '/../../cache/301-law.csv';
 $url = 'https://data.ly.gov.tw/odw/usageFile.action?id=301&type=CSV&fname=301_CSV.csv';
 $tmp_target = __DIR__ . '/../../cache/301-law.csv.tmp';
@@ -90,6 +92,10 @@ while ($rows = fgetcsv($fp)) {
             'version_id' => null,
             'action' => null,
         ];
+    }
+    // 三讀後沒有公布（例：不副署）的，用咨請公布文 OCR 的版本（import-ocr-versions.php）
+    if (($ocr = $ocr_versions[$data['id']] ?? false) and $ocr['date'] >= ($data['latest_version']['date'] ?? '')) {
+        $data['latest_version'] = $ocr;
     }
     Elastic::dbBulkInsert('law', $data['id'], $data);
 }
