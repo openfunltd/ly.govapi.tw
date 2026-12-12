@@ -15,6 +15,14 @@ $files = [];
 foreach ($prefixes as $prefix) {
     $files = array_merge($files, glob("{$dir}/" . str_replace(['*', '?', '['], '', trim($prefix)) . '*') ?: []);
 }
+// 新產生縮圖的圖，把所屬文件 size.json 的「有縮圖」改成 true（LYLib::picSizePath）
+$mark_thumb = function ($src) {
+    $p = LYLib::picSizePath($src);
+    $sizes = LYLib::loadPicSizes($p);
+    $f = basename($src);
+    $sizes[$f] = LYLib::picSizeOf($src);
+    LYLib::savePicSizes($p, $sizes);
+};
 foreach ($files as $src) {
     $thumb = LYLib::picThumbPath($src);
     if (file_exists($thumb)) {
@@ -22,6 +30,7 @@ foreach ($files as $src) {
         continue;
     }
     if (LYLib::makePicThumb($src)) {
+        $mark_thumb($src);
         $made ++;
         if ($limit and $made >= $limit) break;
         if ($made % 1000 == 0) error_log("縮圖 {$made}");

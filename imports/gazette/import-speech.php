@@ -413,22 +413,37 @@ $bill_total = ['hit' => 0, 'items' => 0];
 $pic_dir = __DIR__ . '/agenda-pic';
 $pic_url = 'https://lydata.ronny-s3.click/agenda-pic/';
 $thumb_url = 'https://lydata.ronny-s3.click/agenda-pic-thumb/';
-$get_images = function ($lcidc_id, $html) use ($html_dir, $pic_dir, $pic_url, $thumb_url) {
+// 圖片尺寸讀每份文件的 agenda-pic-thumb/{文件檔名}.size.json（LYLib::picSizePath），沒記過的圖才讀圖檔（ZFS 硬碟，忙的時候一張 0.1 秒以上）。
+// 縮圖還沒產生的圖每次再查一次縮圖在不在。
+$get_images = function ($lcidc_id, $html) use ($html_dir, $pic_dir, $pic_url, $thumb_url, $dry) {
     if (strpos($html, 'embedded:image') === false) return [];
     $lo = @file_get_contents(dirname($html_dir) . "/agenda-html/LCIDC01_{$lcidc_id}.doc.html");
     if (!$lo) return [];
+    $map = GazetteSpeechParser::mapImages($html, $lo);
+    if (!$map) return [];
+    $size_path = LYLib::picSizePath("{$pic_dir}/" . reset($map));
+    $sizes = LYLib::loadPicSizes($size_path);
+    $changed = false;
     $images = [];
-    foreach (GazetteSpeechParser::mapImages($html, $lo) as $name => $file) {
-        $size = @getimagesize("{$pic_dir}/{$file}");
-        if (!$size or $size[0] < 100 or $size[1] < 100) continue;
-        $thumb = LYLib::picThumbPath("{$pic_dir}/{$file}");
+    foreach ($map as $name => $file) {
+        $c = $sizes[$file] ?? null;      // [寬, 高, 有縮圖]
+        if (!$c) {
+            $c = LYLib::picSizeOf("{$pic_dir}/{$file}");
+            $sizes[$file] = $c;
+            $changed = true;
+        } elseif ($c[0] >= 100 and $c[1] >= 100 and !$c[2] and file_exists(LYLib::picThumbPath("{$pic_dir}/{$file}"))) {
+            $sizes[$file][2] = $c[2] = true;
+            $changed = true;
+        }
+        if ($c[0] < 100 or $c[1] < 100) continue;
         $images[$name] = [
             'url' => $pic_url . $file,
-            'thumb' => file_exists($thumb) ? $thumb_url . basename($thumb) : null,
-            'width' => $size[0],
-            'height' => $size[1],
+            'thumb' => $c[2] ? $thumb_url . preg_replace('#\.[^.]*$#', '', $file) . '.jpg' : null,
+            'width' => $c[0],
+            'height' => $c[1],
         ];
     }
+    if ($changed and !$dry) LYLib::savePicSizes($size_path, $sizes);
     return $images;
 };
 $kinds_total = []; $time_total = []; $page_total = ['hit' => 0, 'fill' => 0, 'none' => 0, 'notxt' => 0];

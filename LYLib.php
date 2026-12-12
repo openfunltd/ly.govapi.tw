@@ -990,6 +990,43 @@ class LYLib
         return realpath(dirname($src)) . '-thumb/' . preg_replace('#\.[^.]*$#', '', basename($src)) . '.jpg';
     }
 
+    /**
+     * 公報圖片尺寸：每份公報文件一個 agenda-pic-thumb/{文件檔名}.size.json（例 LCIDC01_1087701_00004.doc.size.json），
+     * 內容 {圖檔名: [寬, 高, 有縮圖]}，讀不到的圖記 [0, 0, false]。agenda-pic 在 ZFS 硬碟上，忙的時候讀一張圖要 0.1 秒以上，
+     * 公報發言匯入（import-speech.php）每份文件幾百到幾千張圖，改讀這份；圖檔名含內容 md5，尺寸不會變。
+     * $pic：agenda-pic 裡的圖檔路徑（{文件檔名}-{md5}.{副檔名}）
+     */
+    public static function picSizePath($pic)
+    {
+        return realpath(dirname($pic)) . '-thumb/' . preg_replace('#-[0-9a-f]{32}(\.[^.]*)?$#', '', basename($pic)) . '.size.json';
+    }
+
+    public static function loadPicSizes($size_path)
+    {
+        if (!file_exists($size_path)) {
+            return [];
+        }
+        return json_decode(file_get_contents($size_path), true) ?: [];
+    }
+
+    public static function savePicSizes($size_path, array $sizes)
+    {
+        ksort($sizes);
+        file_put_contents("{$size_path}.tmp", json_encode($sizes, JSON_UNESCAPED_SLASHES));
+        rename("{$size_path}.tmp", $size_path);
+    }
+
+    /** 一張圖的 [寬, 高, 有縮圖]（讀圖檔，不看 size.json） */
+    public static function picSizeOf($pic)
+    {
+        $size = @getimagesize($pic);
+        $c = [$size[0] ?? 0, $size[1] ?? 0, false];
+        if ($c[0] >= 100 and $c[1] >= 100) {
+            $c[2] = file_exists(self::picThumbPath($pic));
+        }
+        return $c;
+    }
+
     public static function makePicThumb($src)
     {
         $thumb = self::picThumbPath($src);
@@ -1040,7 +1077,8 @@ class LYLib
         }
 
         ini_set("pcre.backtrack_limit", "10000000");
-        $content = preg_replace_callback('#<img ([^>]*?)src="data:([^"]+)"#', function($matches) use ($file, $basename, $dir) {
+        $pic_sizes = [];
+        $content = preg_replace_callback('#<img ([^>]*?)src="data:([^"]+)"#', function($matches) use ($file, $basename, $dir, &$pic_sizes) {
             $attr = $matches[1];
             $data_uri = $matches[2];
 
@@ -1070,6 +1108,7 @@ class LYLib
             error_log("write $target");
             file_put_contents($target, $img);
             self::makePicThumb($target);
+            $pic_sizes[basename($target)] = self::picSizeOf($target);
 
             $s = "<img {$attr}src=\"pic://{$basename}-{$hash}.{$type}\"";
             error_log($s);
@@ -1084,6 +1123,10 @@ class LYLib
         }
 
         file_put_contents($dir . "/agenda-html/{$basename}.html", $content);
+        if ($pic_sizes) {
+            $size_path = self::picSizePath("{$dir}/agenda-pic/" . array_key_first($pic_sizes));
+            self::savePicSizes($size_path, $pic_sizes + self::loadPicSizes($size_path));
+        }
     }
 
     public static function getAgendaHTML($url)
