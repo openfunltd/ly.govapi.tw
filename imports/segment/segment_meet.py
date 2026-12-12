@@ -22,6 +22,7 @@ unit_kind（段的種類，交接文件要求資料端給、畫面不從段名�
 import argparse, collections, json, os, re, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+SPEECH_STATE = os.path.join(HERE, "..", "gazette", "speech-state")
 sys.path.insert(0, HERE)
 
 import lyapi_es
@@ -377,6 +378,15 @@ def meet_info(meet_id):
     for g in m.get("公報發言紀錄") or []:
         for lc in g.get("agenda_lcidc_ids") or []:
             dates.setdefault(lc, (g.get("meetingDate") or [None])[0])
+    # 公報目錄的日期常錯（星期五的國是論壇、議事錄標成下週二）；發言索引用的是文件時間行的日期，有就以它為準，段落跟發言同一天
+    for lc in dates:
+        try:
+            with open(os.path.join(SPEECH_STATE, f"{lc}.json"), encoding="utf-8") as f:
+                d = json.load(f).get("date")
+        except (OSError, ValueError):
+            d = None
+        if d:
+            dates[lc] = d
     return m, dates
 
 

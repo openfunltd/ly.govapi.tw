@@ -636,6 +636,23 @@ class GazetteTranscriptParser
                 $ret->date = sprintf('%d-%02d-%02d', $matches[1] + 1911, $matches[2], $matches[3]);
             }
         }
+        // 上面只在時間行之後還有別的行時才算日期；時間、地點、主席是第一個區塊的最後幾行就會漏掉
+        if (!property_exists($ret, 'date') and property_exists($ret, '時間') and preg_match('#中華民國\s*(\d+)\s*年\s*(\d+)\s*月\s*(\d+)\s*日#u', $ret->{'時間'}, $matches)) {
+            $ret->date = sprintf('%d-%02d-%02d', $matches[1] + 1911, $matches[2], $matches[3]);
+        }
+        // 開頭不在第一個區塊：filterAgendaBlock 在最前面插了「段落：國是論壇」之類的標記區塊，時間行被擠到後面。
+        // 只補日期（不補時間、地點、主席欄位，避免改到其他用途），往後找前幾個區塊開頭的時間行
+        if (!property_exists($ret, 'date')) {
+            foreach (array_slice($ret->blocks, 1, 5) as $blk) {
+                foreach (array_slice($blk, 0, 8) as $l) {
+                    $t = preg_replace('/[\s　]/u', '', $l);
+                    if (preg_match('#^時間[:：]?中華民國(\d+)年(\d+)月(\d+)日#u', $t, $matches)) {
+                        $ret->date = sprintf('%d-%02d-%02d', $matches[1] + 1911, $matches[2], $matches[3]);
+                        break 2;
+                    }
+                }
+            }
+        }
         if ($with_votes and property_exists($ret, 'title') and preg_match('#第(\d+)屆#', $ret->title, $matches)) {
             $term = intval($matches[1]);
             return self::parseVote($ret, $term);

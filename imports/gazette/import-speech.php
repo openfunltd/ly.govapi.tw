@@ -522,6 +522,12 @@ foreach ($targets as $lcidc_id => $target) {
         }
         continue;
     }
+    $catalog_date = $record->meetingDate[0] ?? null;
+    if ($info['date'] and $catalog_date and abs(strtotime($info['date']) - strtotime($catalog_date)) > 15 * 86400) {
+        // 時間行日期優先（公報目錄常把星期五的國是論壇、議事錄標成下週二）；但差太多（實測有公報把年份印錯一年的）就信目錄
+        error_log("{$lcidc_id}: 時間行日期 {$info['date']} 與公報目錄 {$catalog_date} 差超過 15 天，用目錄日期");
+        $info['date'] = null;
+    }
     if (!$info['date']) {
         // 公報文件沒有時間行時用公報發言紀錄的日期
         $info['date'] = $record->meetingDate[0] ?? ($meet->dates[0] ?? null);
