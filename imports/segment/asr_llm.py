@@ -117,6 +117,62 @@ def agenda_items(m, date):
     return out
 
 
+MEETINFO = "https://www.ly.gov.tw/Pages/MeetInfo.aspx?nodeid=45028&InfoType=meetingid&meetingid={}"
+
+
+def speaker_signup(m):
+    """立法院全球資訊網「委員發言名單」：公聽會也列學者專家，依登記順序。meetingid 取自議事網資料「會議影片」連結
+    （ivod.ly.gov.tw/Demand/Meetvod?Meet=…）；一場多天就有多個。透過專案 proxy（config 的 https_proxy）抓，快取在 .cache/。
+    回傳 [姓名]（去重、保持順序）。"""
+    import subprocess, html as H
+    ids = []
+    for x in m.get("議事網資料") or []:
+        for l in x.get("連結") or []:
+            q = re.search(r'[?&]Meet=(\w+)', l.get("連結") or "")
+            if q and q.group(1) not in ids:
+                ids.append(q.group(1))
+    if not ids:
+        # 議事網資料還沒有影片連結（議事網頁面晚抓）：改取 IVOD 影片頁裡的 lym_id（同一個 meetingid）
+        import ivod_to_paras as T
+        for day in T.meet_ivods(m.get("會議代碼")).values():
+            for d in day:
+                fn = os.path.join(HERE, "..", "ivod", "html", f"{d['IVOD_ID']}.html")
+                q = re.search(r'"lym_id":"(\d+)"', open(fn, encoding="utf-8", errors="replace").read()) if os.path.exists(fn) else None
+                if q and q.group(1) not in ids:
+                    ids.append(q.group(1))
+    names = []
+    for mid in ids:
+        fn = os.path.join(CACHE, f"meetinfo-{mid}.html")
+        # 還沒散會的名單會變，不用快取
+        if (not os.path.exists(fn) or os.path.getsize(fn) < 10000
+                or "散會" not in open(fn, encoding="utf-8", errors="replace").read()):
+            php = ('include "' + os.path.join(HERE, "..", "..", "init.inc.php") + '"; '
+                   'system("curl -s -4 --max-time 60 -o " . escapeshellarg($argv[1]) . " " . escapeshellarg($argv[2]));')
+            subprocess.run(["php", "-r", php, fn, MEETINFO.format(mid)], check=False)
+        if not os.path.exists(fn):
+            continue
+        t = open(fn, encoding="utf-8", errors="replace").read()
+        t = H.unescape(re.sub(r'<[^>]+>', '\n', re.sub(r'<script.*?</script>', '', t, flags=re.S)))
+        i = t.find("不在場/不發言")
+        for line in t[i:].splitlines() if i >= 0 else []:
+            q = re.match(r'^\s*\d{4}\s+(\S+)\s*$', line)
+            if q:
+                if q.group(1) not in names:
+                    names.append(q.group(1))
+            elif line.strip() == ":::":
+                break
+    return names
+
+
+def expert_label_ok(label, experts):
+    """學者專家的標籤：姓＋職稱＋名（楊教授泰順），名字要在發言登記名單裡。"""
+    for n in experts:
+        for k in (1, 2):                      # 複姓：陳張教授培倫
+            if len(n) > k and label.startswith(n[:k]) and label.endswith(n[k:]) and re.fullmatch(r'[一-鿿]{1,6}', label[k:len(label) - len(n) + k]):
+                return True
+    return False
+
+
 def proc_terms():
     import asr_rules
     terms = {r for _, r in asr_rules.R2 if isinstance(r, str) and re.fullmatch(r'[一-鿿]{2,10}', r)}
@@ -167,6 +223,9 @@ def export(meet_id, date, version=VERSION):
     offs = officials_today(ivods)
     laws = sorted(set(asr_rules.laws_of_meet(m) or [])) + LAW_ALIASES
     agenda = agenda_items(m, date)
+    leg_names = {r["姓名"] for r in roster}
+    signup = speaker_signup(m)
+    experts = [n for n in signup if not any(l.startswith(n) for l in leg_names)]
     sp = lambda s: re.sub(r'[\s　]+', ' ', s or "").strip()
     lists = [
         "# 名單（公報前就有的資料；修人名、法案名、機關名、程序用語、說話者標籤只能用這裡的寫法）",
@@ -175,6 +234,15 @@ def export(meet_id, date, version=VERSION):
         "",
         "## 立法委員名單（會議當天在職；格式：姓名｜黨籍｜公報寫法，說話者標籤用公報寫法）",
         "\n".join(f"- {r['姓名']}｜{r['黨籍']}｜{r['公報寫法']}" for r in roster),
+        "",
+        "## 今日發言登記名單（立法院全球資訊網「委員發言名單」，依登記順序；含學者專家）",
+        "、".join(signup) or "（無）",
+        "",
+        "## 今日學者專家（發言登記名單裡不是立委的人）",
+        ("、".join(experts) + "\n"
+         "- 學者專家的名字跟官員一樣處理：文字裡（主席點名、致謝、自我介紹）的人名，姓或名至少一字同音就**必須**換成這裡的寫法（楊太順→楊泰順、長桂美→仉桂美）。\n"
+         "- 說話者標籤：點名句或自我介紹講得出職稱的，用「姓＋職稱＋名」（例：楊教授泰順、鄭助理教授光倫、黃研究員崇祐），名字只准用這裡的寫法；講不出職稱的標 `在場人員`。\n"
+         "- 公聽會大多照登記順序發言，主席點名對不上時可參考順序，但以實際內容為準。") if experts else "（無）",
         "",
         "## 今日語者辨識認到的官員與列席人員（公報寫法）",
         "、".join(offs) or "（無）",
@@ -217,7 +285,7 @@ def export(meet_id, date, version=VERSION):
                 "heads": [r["text"][:20] for r in rows], "paragraphs": rows}
     json.dump(manifest, open(os.path.join(d, "manifest.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=1)
     print(f"{d}: 段落 {len(rows)}、字 {sum(len(r['text']) for r in rows)}、{len(chunks)} 片；立委 {len(roster)}、今日官員 {len(offs)}、"
-          f"法名 {len(laws)}、案由 {len(agenda)}；prompt {len(prompt)} 字")
+          f"法名 {len(laws)}、案由 {len(agenda)}、發言登記 {len(signup)}（專家 {len(experts)}）；prompt {len(prompt)} 字")
 
 
 def hms(sec):
@@ -278,6 +346,8 @@ def assemble(meet_id, date, version=VERSION, min_ratio=0.5):
     agenda = agenda_items(m, date)
     allowed = FIXED_LABELS | {r["公報寫法"] for r in roster_today(m.get("屆"), date)} | official_labels()
     allowed |= {p["label"] for p in man["paragraphs"]}          # 原本 pyannote 給的標籤也算（今日官員）
+    legs = [r["姓名"] for r in roster_today(m.get("屆"), date)]
+    experts = [n for n in speaker_signup(m) if not any(l.startswith(n) for l in legs)]
     got = {}
     for k in range(1, len(man["chunks"]) + 1):
         fn = os.path.join(d, f"out-{k:02d}.json")
@@ -305,7 +375,7 @@ def assemble(meet_id, date, version=VERSION, min_ratio=0.5):
                 stats["空輸出（用原文）"] += 1
             rows.append(row); continue
         for q in pieces:
-            if q["label"] not in allowed:
+            if q["label"] not in allowed and not expert_label_ok(q["label"], experts):
                 stats["標籤不在名單（改回原標籤）"] += 1
                 row.setdefault("bad_labels", []).append(q["label"])
                 q["label"] = p["label"]
