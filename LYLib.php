@@ -149,6 +149,43 @@ class LYLib
         return self::$consult_meets;
     }
     /**
+     * 公聽會／考察的會議標題。事由（meetingContent）通常是「舉行「○○」公聽會」，比會議名稱（「立法院○○委員會公聽會」）有內容，
+     * 但公聽會有的事由是討論提綱（修憲委員會「討論提綱\r\n一、…」）、開會單位（「立法院第11屆第4會期教育及文化委員會」）、
+     * 行業別清單（服貿協議公聽會），題目反而在會議名稱；也有題目拆成多行的。公聽會依序取：
+     *   1. 事由第一行含「公聽會」
+     *   2. 事由接成一行後，前 80 字內出現「公聽會」：取到「公聽會」為止（後面緊接的「（第○場）」也留著）
+     *   3. 事由不是題目（討論提綱／題綱／議題、立法院第…、行業別、一、）且會議名稱含「公聽會」：會議名稱
+     *   4. 事由（接成一行）、會議名稱
+     * 考察的事由常是多行行程（上午考察…、下午考察…），維持用整段事由。空白收成一格，結尾的標點去掉。
+     */
+    public static function hearingTitle($content, $name, $type = '公聽會')
+    {
+        $norm = fn($s) => preg_replace('#[：:。，,；;\s]+$#u', '', trim(preg_replace('#\s+#u', ' ', (string)$s)));
+        $content = trim(str_replace("\r", '', (string)$content));
+        $name = $norm($name);
+        $lines = array_values(array_filter(array_map('trim', explode("\n", $content)), 'strlen'));
+        $joined = $norm(implode($type === '考察' ? ' ' : '', $lines));
+        if ($type === '公聽會') {
+            $kw = '公聽會';
+            if ($lines and mb_strpos($lines[0], $kw) !== false) {
+                return $norm($lines[0]);
+            }
+            $p = mb_strpos($joined, $kw);
+            if ($p !== false and $p < 80) {
+                $rest = mb_substr($joined, $p + mb_strlen($kw));
+                return mb_substr($joined, 0, $p + mb_strlen($kw)) . (preg_match('#^[（(]第.{1,3}場[）)]#u', $rest, $m) ? $m[0] : '');
+            }
+            if (mb_strpos($name, $kw) !== false and ($joined === '' or preg_match('#^(討論(提綱|題綱|議題)|立法院第|行業別|一、)#u', $joined))) {
+                return $name;
+            }
+        }
+        if ($joined !== '') {
+            return $joined;
+        }
+        return $name !== '' ? $name : null;
+    }
+
+    /**
      * consultToId 處理把黨團協商轉換成 id
      */
     public static function consultToId($from, $data, $type = '黨團協商')
@@ -197,14 +234,12 @@ class LYLib
                     } catch (Exception $e) {
                     }
                 }
-                if (property_exists($data, 'meetingContent') and !is_null($data->meetingContent)) {
-                    $ret->title = $data->meetingContent;
-                } elseif (property_exists($data, 'meetingName') and !is_null($data->meetingName)) {
-                    $ret->title = $data->meetingName;
-                } else {
+                $title = self::hearingTitle($data->meetingContent ?? null, $data->meetingName ?? null, $ret->type);
+                if (is_null($title)) {
                     print_r($data);
                     exit;
                 }
+                $ret->title = $title;
                 // TODO: 處理會議相關法律
             } else {
                 print_r($data);
