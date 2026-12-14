@@ -819,6 +819,18 @@ class GazetteSpeechParser
                 if ($kind === '標題') {
                     $header = self::parseHeader($lines);
                 }
+                // 解析器只讀第一個區塊的主席欄，前面插了「段落：國是論壇」標記區塊就讀不到（院會-11-6-6 國是論壇）：
+                // 用標題區塊的主席；續冊沒有標題，用匯入端給的同一場同一天其他文件的主席
+                if (!$chair_name) {
+                    $alt = trim(preg_replace('#[（(].*$#u', '', (string)($header['主席'] ?? '')));
+                    $alt = preg_split('#[\s　/、]+#u', $alt)[0] ?? '';
+                    if ($alt !== '') {
+                        [$chair_name] = self::normalizeSpeaker($alt, null, $meta['term'] ?? null);
+                    } elseif (!empty($meta['chair'])) {
+                        $chair_name = $meta['chair'];
+                    }
+                    if ($chair_name === '主席') $chair_name = null;
+                }
             } elseif (strpos($first, '段落：議事錄：') === 0) {
                 $kind = '議事錄';
                 $in_minutes = true;

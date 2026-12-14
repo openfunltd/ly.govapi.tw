@@ -518,6 +518,22 @@ foreach ($targets as $lcidc_id => $target) {
             }
         }
     }
+    // 續冊沒有標題區塊、讀不到主席：用同一場同一天其他文件標題的主席（只有一種時才用）
+    $my = $get_header($lcidc_id);
+    $my_date = $my['date'] ?? ($record->meetingDate[0] ?? null);
+    $chairs = [];
+    foreach ($meet_ids as $mid) {
+        foreach ($meet_docs[$mid] ?? [] as $other) {
+            if ($other !== $lcidc_id and ($h = $get_header($other)) and ($h['date'] ?? null) === $my_date and !empty($h['header']['主席'])) {
+                $c = preg_split('#[\s　/、]+#u', trim(preg_replace('#[（(].*$#u', '', $h['header']['主席'])))[0];
+                [$cn] = GazetteSpeechParser::normalizeSpeaker($c, null, $meta['term']);
+                if ($cn and $cn !== '主席') $chairs[$cn] = true;
+            }
+        }
+    }
+    if (count($chairs) === 1) {
+        $meta['chair'] = array_key_first($chairs);
+    }
     if (!empty($target['reflow'])) {
         $meta['date'] = $record->meetingDate[0] ?? null;
     } else {
