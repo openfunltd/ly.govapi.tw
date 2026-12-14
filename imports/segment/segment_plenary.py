@@ -1183,6 +1183,8 @@ FILLER_NAME = "（程序／表決）"
 # 質詢型的缺口是點名前的開場（含行政院長的施政報告）、宣告與結尾的散會
 FILLER_BY_KIND = {"總預算案": "（階段未判定）", "施政質詢": "（點名之外）", "國是論壇": "（點名之外）",
                   "專案報告質詢": "（點名之外）", "總預算案報告質詢": "（點名之外）"}
+OPENING_NAME = "開場"
+FORUM_START = re.compile(r'^(?:報告院會[，,]\s*)?(?:現在)?(?:開始)?進行國是論壇')
 
 
 def unplaced_keys(sessions):
@@ -1254,19 +1256,46 @@ def fill_unplaced(sessions):
     # 缺口可能互相包含（A session 的 _paras 比 B 小，B 的缺口被 A 的 section 切成兩半不會發生，
     # 但 A 的缺口是 B 的缺口的子集會）：已補的鍵不再補
     done, added = set(), 0
+    openings = []
     for keys, (score, n, a, b) in sorted(best.items(), key=lambda kv: (kv[1][1], kv[1][2])):
         if any(k in done for k in keys):
             continue
         done |= set(keys)
         x = sessions[n]
         ps = x["_paras"]
+        # 國是論壇開頭主席的開場白（「卓院長、鄭副院長…早安」）：主席說「進行國是論壇」才算國是論壇開始，
+        # 之前的話自成一個「開場」單元，排在國是論壇前面，也方便比較歷次主席的開場（2026-12-14 Ronny）。
+        # 「進行國是論壇」那句起到第一位委員之前，併進第一位委員的段（跟其他委員的段從主席點名開始一致）
+        secs = x["sections"]
+        if (x["kind"] == "國是論壇" and secs and b < min(s.get("start", 0) for s in secs)
+                and all(ps[k]["speaker"] == "主席" for k in range(a, b + 1) if ps[k]["kind"] == "say" and ps[k]["text"].strip())):
+            say = [k for k in range(a, b + 1) if ps[k]["kind"] == "say" and ps[k]["text"].strip()]
+            k0 = next((k for k in say if FORUM_START.search(ps[k]["text"])), None)
+            head = [k for k in say if k0 is None or k < k0]
+            if k0 is not None:
+                first_sec = min(secs, key=lambda s: s.get("start", 0))
+                first_sec["start"] = k0
+                annotate_sections({"sections": [first_sec]}, ps)
+            if head:
+                openings.append((n, head[0], head[-1]))
+            added += len(say)
+            continue
         first = next((ps[k]["text"].strip() for k in range(a, b + 1)
                       if ps[k]["speaker"] == "主席" and ps[k]["kind"] == "say" and ps[k]["text"].strip()), "")
-        sec = {"name": FILLER_BY_KIND.get(x["kind"], FILLER_NAME) + first[:24], "start": a, "end": b, "tags": [], "filler": True}
+        name = FILLER_BY_KIND.get(x["kind"], FILLER_NAME) + first[:24]
+        sec = {"name": name, "start": a, "end": b, "tags": [], "filler": True}
         pos = next((i for i, s in enumerate(x["sections"]) if s.get("start", 0) > a), len(x["sections"]))
         x["sections"].insert(pos, sec)
         annotate_sections({"sections": [sec]}, ps)
         added += sum(1 for k in range(a, b + 1) if ps[k]["kind"] == "say" and ps[k]["text"].strip())
+    for n, a, b in sorted(openings, reverse=True):
+        ps = sessions[n]["_paras"][a:b + 1]
+        op = {"name": "開場", "kind": "開場", "記錄數": 0, "段落數": len(ps), "attachments": [], "_paras": ps,
+              "sections": [{"name": OPENING_NAME, "start": 0, "end": len(ps) - 1, "tags": [], "filler": True}],
+              "_lcs": sessions[n].get("_lcs") or [], "note": "國是論壇之前主席的開場白",
+              "order_hint": sessions[n].get("order_hint")}
+        annotate_sections(op, ps)
+        sessions.insert(n, op)
     return added
 
 

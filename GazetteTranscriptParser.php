@@ -437,10 +437,20 @@ class GazetteTranscriptParser
                     $idx ++;
                     $p_dom = array_shift($p_doms);
                     $line = trim($p_dom->textContent);
-                    $current_block[] = $line;
                     if (strpos($line, '：') !== false) {
+                        // 「主席：卓院長、鄭副院長…」是第一句發言，不是開頭的時間、地點、主席欄位：另起一個區塊
+                        // （原本收進開頭區塊，整段被當成附件，院會-11-6-6 的國是論壇開場多切出一段）
+                        $blocks[] = $current_block;
+                        $block_lines[] = $current_line;
+                        $current_line = $idx;
+                        $current_block = [$line];
+                        // 開場白跟「（報告院會，現在）進行國是論壇」在同一行：拆成兩行，開場才能自成一段
+                        if (preg_match('#^(主席：.+?。)((?:報告院會[，,]\s*)?(?:現在)?(?:開始)?進行國是論壇.*)$#u', $line, $fm)) {
+                            $current_block = [$fm[1], $fm[2]];
+                        }
                         break;
                     }
+                    $current_block[] = $line;
                 }
                 continue;
             }

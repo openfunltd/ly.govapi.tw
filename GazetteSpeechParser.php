@@ -679,11 +679,15 @@ class GazetteSpeechParser
     const CHAIR_DONE = '#(通過|無異議|沒有異議|處理完畢|宣讀完畢|列入紀錄|列入公報紀錄|照案處理)[^，。：:？]{0,6}[。！]?$#u';
     const CHAIR_NEXT = '#^(報告院會[，,]\s*)?(?!現在作以下|我們(?:就)?作以下)(現在|我們|接著|繼續|再來|下面|進行|先處理|在進行|請議事人員|請宣讀|請秘書長)#u';
 
+    const FORUM_START = '#^(報告院會[，,]\s*)?(現在)?(開始)?進行國是論壇#u';
+
     public static function splitChairLines($lines)
     {
         $parts = [[]];
         foreach ($lines as $i => $l) {
-            if ($i > 0 and preg_match(self::CHAIR_DONE, $lines[$i - 1]) and preg_match(self::CHAIR_NEXT, $l)) {
+            // 國是論壇的開場白（「卓院長、鄭副院長…早安」）跟「進行國是論壇，首先請○○委員發言」分開，開場才能自成一段（2026-12-14）
+            if ($i > 0 and (preg_match(self::CHAIR_DONE, $lines[$i - 1]) and preg_match(self::CHAIR_NEXT, $l)
+                or preg_match(self::FORUM_START, $l))) {
                 $parts[] = [];
             }
             $parts[count($parts) - 1][] = $l;
@@ -745,6 +749,7 @@ class GazetteSpeechParser
 
         $docs = [];
         $header = null;
+        $first_seen = false;
         $seq = 0;
         $section = null;
         $in_minutes = false;
@@ -806,8 +811,10 @@ class GazetteSpeechParser
             $time = null; $time_source = null; $clip_id = null;
             $text_lines = $lines;
 
-            if ($block_idx == 0 and !count($docs)) {
+            if (!$first_seen and !count($docs)) {
+                // 第一個內容區塊（前面可能有「段落：國是論壇」標記區塊，所以不看 block_idx）
                 // 有會議標題、時間、地點、主席才是標題；沒有的（續冊開頭直接是審查結果、預算表）是附件
+                $first_seen = true;
                 $kind = (preg_grep('#紀錄|議事錄|^時[\s　]*間|^地[\s　]*點|^主[\s　]*席|^繼續開會#u', $lines)) ? '標題' : '附件';
                 if ($kind === '標題') {
                     $header = self::parseHeader($lines);

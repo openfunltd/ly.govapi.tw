@@ -45,9 +45,13 @@ VERSION = 1                  # 本檔的輸出格式／對應規則版本
 _PARSED_URL = re.compile(r'/gazette_agenda_doc/(\d+_\d+)/parsed$')
 
 
+PARSER_FILE = os.path.join(HERE, "..", "..", "GazetteTranscriptParser.php")
+
+
 def local_parsed(lcidc):
     key = stages.parsed_path(lcidc)
-    if os.path.exists(key):
+    # parser 改過（檔案比快取新）就重算，不然 block_lines 跟重匯後 speech 的 block_line 對不上
+    if os.path.exists(key) and os.path.getmtime(key) >= os.path.getmtime(PARSER_FILE):
         try:
             return json.load(open(key, encoding="utf-8"))
         except ValueError:
