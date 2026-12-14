@@ -19,6 +19,7 @@ unit_kind（段的種類，交接文件要求資料端給、畫面不從段名�
   person（人段）／case（案段）／stage（階段段）／group（分組標題）／procedure（過場、程序段）／attachment（書面資料）
   第一版規則寫在 UNIT_KIND_RULES，是依 James 各切分器的 kind／role 對照出來的，待 James 核。
 """
+import glob
 import argparse, collections, json, os, re, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -42,7 +43,7 @@ VERSION = 1                  # 本檔的輸出格式／對應規則版本
 # 匯入端自己就有 tikahtml（imports/gazette/agenda-tikahtml/），用 parsed.php 跑同一個 GazetteTranscriptParser，
 # 寫進切分器原本的快取檔（檔名規則相同），其他網址照舊打 API。
 
-_PARSED_URL = re.compile(r'/gazette_agenda_doc/(\d+_\d+)/parsed$')
+_PARSED_URL = re.compile(r'/gazette_agenda_doc/(\d+_\d+|dangtuan-[\w.\-]+)/parsed$')
 
 
 PARSER_FILE = os.path.join(HERE, "..", "..", "GazetteTranscriptParser.php")
@@ -424,6 +425,25 @@ def run_meet(meet_id, mode=None):
     return {"meet_id": meet_id, "meet_type": meet_type, "segmenter": segmenter, "extra": extra, "sections": docs}, None
 
 
+def caucus_siblings(lcidc):
+    """同一場黨團協商的其他紀錄 PDF（dangtuan-…，看發言匯入狀態檔的 meets）。"""
+    sd = os.path.join(HERE, "..", "gazette", "speech-state")
+    try:
+        meet = (json.load(open(os.path.join(sd, f"{lcidc}.json"), encoding="utf-8")).get("meets") or [None])[0]
+    except (OSError, ValueError):
+        return []
+    if not meet:
+        return []
+    out = []
+    for f in glob.glob(os.path.join(sd, "dangtuan-*.json")):
+        try:
+            if meet in (json.load(open(f, encoding="utf-8")).get("meets") or []):
+                out.append(os.path.basename(f)[:-5])
+        except (OSError, ValueError):
+            pass
+    return sorted(out)
+
+
 def run_caucus(lcidc):
     import segment_caucus as SC
     _wrap_fetch(SC.NG)
@@ -431,7 +451,15 @@ def run_caucus(lcidc):
     if r.get("error"):
         return None, f"{lcidc}: {r['error']}"
     segmenter, sessions, extra = from_caucus(lcidc, r)
-    meet_id = next((s.get("meet_id") for s in sessions if s.get("meet_id")), None) or f"公報-{lcidc}"
+    meet_id = next((s.get("meet_id") for s in sessions if s.get("meet_id")), None)
+    if not meet_id:
+        # 黨團協商紀錄 PDF（dangtuan-…）：會議代碼記在發言匯入狀態檔
+        try:
+            st = json.load(open(os.path.join(HERE, "..", "gazette", "speech-state", f"{lcidc}.json"), encoding="utf-8"))
+            meet_id = (st.get("meets") or [None])[0]
+        except (OSError, ValueError):
+            pass
+    meet_id = meet_id or f"公報-{lcidc}"
     docs = build_docs(meet_id, "黨團協商", segmenter, sessions, SeqMap(), {}, term=None)
     return {"meet_id": meet_id, "meet_type": "黨團協商", "segmenter": segmenter, "extra": extra, "sections": docs}, None
 
@@ -453,9 +481,33 @@ def main():
     os.makedirs(a.out, exist_ok=True)
     if a.index:
         lyapi_es.ensure_index(INDEX, MAPPINGS)
-    jobs = [(i, False) for i in a.ids] + [(i, True) for i in a.caucus]
-    for ident, is_caucus in jobs:
-        out, err = (run_caucus(ident) if is_caucus else run_meet(ident))
+    results = []
+    for ident in a.ids:
+        results.append(run_meet(ident))
+    # 黨團協商以文件跑；同一場會議有好幾份紀錄 PDF（黨團協商-2026011255 有三份）要併成一場，不然後寫的蓋掉前面的。
+    # 同一場的其他文件沒在這次指定時，從發言匯入狀態檔補齊
+    caucus = list(a.caucus)
+    for ident in a.caucus:
+        for other in caucus_siblings(ident):
+            if other not in caucus:
+                caucus.append(other)
+    merged = {}
+    for ident in sorted(caucus):
+        out, err = run_caucus(ident)
+        if err:
+            results.append((None, err))
+            continue
+        if out["meet_id"] in merged:
+            base = merged[out["meet_id"]]
+            off = max((d["session_no"] for d in base["sections"]), default=0)
+            for d in out["sections"]:
+                d["session_no"] += off
+                d["id"] = f"{out['meet_id']}|{d['session_no']}|{d['section_no']}"
+            base["sections"] += out["sections"]
+        else:
+            merged[out["meet_id"]] = out
+    results += [(o, None) for o in merged.values()]
+    for out, err in results:
         if err:
             print(err, file=sys.stderr)
             continue
