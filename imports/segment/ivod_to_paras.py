@@ -205,6 +205,39 @@ DROPPED = collections.Counter()
 LLM_OVERRIDE = {}
 LLM_OVERRIDE_N = {}      # {(meet_id, date): 匯出時的段落總數}
 LLM_OVERRIDE_MODEL = {}  # {(meet_id, date): 整理稿的版本標籤（如 sonnet-v1／sonnet-v2.1），頁首顯示用}，用來檢查轉接層段數跟匯出時一致（對得齊才能逐段換）
+LLM_OVERRIDE_HEADS = {}  # {(meet_id, date): 匯出時每段開頭 20 字}，段數一樣但內容變了也不套
+
+
+def apply_llm(paras, ov, stats):
+    """LLM 整理結果套回段落。ov[i] 是字串（產品二只改文字）或 pieces [{label, text}]（終結版：可改說話者、拆段；空陣列＝幻聽刪段）。
+    拆段的影片秒數依字數比例分。說話者改了的，raw 也改成新標籤（宣讀人員判斷看 raw）。"""
+    out = []
+    for i, p in enumerate(paras):
+        t = ov.get(i)
+        if t is None:
+            out.append(p); continue
+        if isinstance(t, str):
+            if t.strip():
+                p["text"] = t.strip(); stats["LLM 整理段"] += 1
+            out.append(p); continue
+        if not t:
+            stats["LLM 幻聽刪段"] += 1; continue
+        stats["LLM 整理段"] += 1
+        if len(t) > 1:
+            stats["LLM 拆段"] += 1
+        total = sum(len(q["text"]) for q in t) or 1
+        pos, dur = 0, p["end"] - p["start"]
+        for q in t:
+            np = dict(p)
+            np["text"] = q["text"]
+            np["start"] = p["start"] + dur * pos / total
+            pos += len(q["text"])
+            np["end"] = p["start"] + dur * pos / total
+            if q["label"] != p["label"]:
+                np["label"] = np["raw"] = q["label"]
+                stats["LLM 改說話者"] += 1
+            out.append(np)
+    return out
 
 
 def is_loop(text, n=6, ratio=0.3):
@@ -375,14 +408,12 @@ def build_pseudo_meet(meet_id, fix=False):
             fix_stats.update(asr_rules.fix_paragraphs(paras, committee=not meet_id.startswith("院會"), laws=asr_rules.laws_of_meet(m)))
         ov = LLM_OVERRIDE.get((meet_id, date))
         if ov:
-            n_ov = 0
-            for i, p in enumerate(paras):
-                t = ov.get(i)
-                if t and t.strip():
-                    p["text"] = t.strip(); n_ov += 1
-            fix_stats["LLM 整理段"] += n_ov
-            if LLM_OVERRIDE_N.get((meet_id, date)) not in (None, len(paras)):
+            heads = LLM_OVERRIDE_HEADS.get((meet_id, date))
+            if LLM_OVERRIDE_N.get((meet_id, date)) not in (None, len(paras)) or (heads and heads != [p["text"][:20] for p in paras]):
+                # 轉接層／規則層改過，段落對不齊，不套（要重新 export＋跑 LLM）
                 fix_stats["LLM 段數不符"] += 1
+            else:
+                paras = apply_llm(paras, ov, fix_stats)
         regions = split_regions(paras)
         if q_day and not any(r == "施政質詢" for r, _ in regions):
             regions = recover_questioning(regions)

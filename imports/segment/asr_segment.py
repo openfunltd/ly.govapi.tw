@@ -40,6 +40,10 @@ SOURCE = "research-ly-meet findings/asr 93b0034 (2026-11-23)"
 VERSIONS = collections.OrderedDict([
     ("原始-1", {"fix": False, "label": "原始 AI 逐字稿：whisperx 文字＋pyannote 語者，轉接層只合段、補句號，不改字"}),
     ("規則層-1", {"fix": True, "label": "規則層：簡轉繁、程序詞封閉替換、主席句補句界、點名人名拼音比對等 12 組規則（asr_rules.py），不用 LLM"}),
+    ("終結版-1", {"fix": True, "llm": "終結版-1",
+                 "label": "AI 終結版：規則層之後交給 LLM（asr-llm-skill/終結版-1.md）修錯字、改說話者、換人處拆段、對照議事日程修宣讀、刪幻聽，再切段落；只有跑過 LLM 的日期有整理"}),
+    ("終結版-2", {"fix": True, "llm": "終結版-2",
+                 "label": "AI 終結版-2：同終結版-1，讀音不近的詞在上下文、列席官員、當天議題都確定合理時也可以換（asr-llm-skill/終結版-2.md）"}),
 ])
 
 MAPPINGS = {
@@ -109,6 +113,13 @@ def build(meet_id, version):
     if not m:
         return None, f"{meet_id}: 本機沒有會議資料"
     meet_type = m.get("會議種類") or ""
+    T.LLM_OVERRIDE.clear(); T.LLM_OVERRIDE_N.clear(); T.LLM_OVERRIDE_MODEL.clear(); T.LLM_OVERRIDE_HEADS.clear()
+    llm_dates = None
+    if cfg.get("llm"):
+        import asr_llm
+        llm_dates = asr_llm.load(meet_id, cfg["llm"])
+        if not llm_dates:
+            return None, f"{meet_id}: 還沒有 {cfg['llm']} 的 LLM 整理結果（asr_llm.py export／assemble）"
     pseudo, docs = T.build_pseudo_meet(meet_id, fix=cfg["fix"])
     if not docs:
         return None, f"{meet_id}: 沒有 Full 影片的 AI 逐字稿"
@@ -131,6 +142,8 @@ def build(meet_id, version):
     # 原始語者標籤（pyannote 的 SPEAKER_xx 或名字），轉接層段落有記
     stats = dict(pseudo.get("_fix_stats") or {})
     stats.update({f"轉接層：{k}": v for k, v in (pseudo.get("_dropped") or {}).items()})
+    if llm_dates is not None:
+        stats["LLM 整理日期"] = llm_dates
     now = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
     return {
         "id": f"{meet_id}|{version}",
