@@ -110,7 +110,10 @@ def paragraphs(docs):
 RESPONSE_CALL = re.compile(r'請[^。]{0,40}(?:說明|答復|答覆|回應|回答|補充)')
 
 
-def sections(ps):
+ASR_CALL_NAME = re.compile(r'請(?:接下來)?([^，。？！]{2,40}?)(?:來)?(?:發言|報告|說明|分享)')
+
+
+def sections(ps, asr=False):
     """回傳 (sections, attachments)。section = {name, role, call, paras:[p...]}
 
     切點：主席點名某人（「請…○○…發言」），且這個人接著開始講話。
@@ -157,13 +160,20 @@ def sections(ps):
             if called and not hit and role(spk, called["text"]) == "official" and GOV_ORG.search(called["text"]) \
                     and re.search(r'請[^。]{0,30}(?:報告|說明|補充|發言)', called["text"]):
                 hit = True             # 主席只點機關不點名（「接下來請勞動部代表報告」），由官員上台
+            asr_name = None
+            if asr and called and not p["text"].startswith(("（在席位上）", "(在席位上)")) \
+                    and not any(k in called["text"] for k in name_keys(spk)):
+                # AI 逐字稿：語者辨識常把專家認成別人或「在場人員」，名字對不上；改信主席的點名句，段名取點名句裡的人
+                mm = ASR_CALL_NAME.search(called["text"])
+                if mm and not RESPONSE_CALL.search(called["text"]):
+                    hit, asr_name = True, mm.group(1)
             phase_ann = any(phase_of_text(c["text"]) for c in chair_run)
             answering = (hit and cur["role"] == "legislator" and RESPONSE_CALL.search(called["text"])
                          and role(spk, called["text"]) == "official" and not phase_ann)
             # 會議紀錄一開頭就是別人講話、主席還沒開口（少數文件缺開場）→ 直接開段；在席位上的插話除外
             opening = (cur["name"] == "（開場）" and not any(q["speaker"] == "主席" for q in cur["paras"])
                        and not p["text"].startswith(("（在席位上）", "(在席位上)")))
-            if (hit and not answering and spk != cur["name"]) or opening:
+            if (hit and not answering and (asr_name or spk) != cur["name"]) or opening:
                 # 主席連續講的段落中，從「階段宣告或點名句」那一段起，移到新 section 開頭；
                 # 之前的（例如「謝謝○○」的點評）留在前一位
                 start = next((c for c in chair_run if phase_of_text(c["text"]) or c is called), None)
@@ -171,7 +181,7 @@ def sections(ps):
                 if start is not None and start in cur["paras"]:
                     k = cur["paras"].index(start)
                     moved, cur["paras"] = cur["paras"][k:], cur["paras"][:k]
-                cur = {"name": spk, "role": role(spk, called["text"] if hit else ""),
+                cur = {"name": asr_name or spk, "role": role(asr_name or spk, called["text"] if hit else ""),
                        "call": called["text"] if hit else "", "paras": moved}
                 secs.append(cur)
             chair_run = []

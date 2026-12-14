@@ -131,6 +131,13 @@ def build(meet_id, version):
     elif meet_type in ("委員會", "聯席會議", "臨時會委員會", "臨時會聯席會議"):
         segmenter, sessions, extra = _committee_sessions(meet_id, m, docs)
         segmenter = "委員會"
+    elif meet_type == "公聽會":
+        # 公聽會：同公報版 segment_hearing 的 C 模式（階段 → 被點名發言的人），假文件當公報文件
+        import segment_hearing as SHg
+        lcs = sorted(docs)
+        secs, _atts = SHg.sections(SHg.paragraphs(lcs), asr=True)
+        segmenter, sessions, extra = SM.from_hearing({"docs": lcs, "note": "", "sections": secs, "attachments": [],
+                                                      "C": SHg.sessions_role(secs, False)})
     else:
         return None, f"{meet_id}: 會議種類「{meet_type}」還沒有 AI 版切分"
     seqmap = AsrSeqMap(docs, pseudo["_times"])
