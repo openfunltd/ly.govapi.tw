@@ -184,6 +184,11 @@ def reading_mask(ps, a, b):
     reading = False
     for i in range(a, b + 1):
         p = ps[i]
+        if p.get("kind") in ("say", "reading") and (T.is_reader(p.get("speaker") or "") or re.match(r'宣讀人員\d*[：:]', p.get("text") or "")):
+            # LLM 版把宣讀改標成「宣讀人員」：整段是清單，不切段；後面接著的主席段若還像清單（LLM 沒改到的）也一起算
+            masked.append(i)
+            reading = not re.search(r'宣讀完畢', p.get("text") or "")
+            continue
         if p.get("speaker") != "主席" or p.get("kind") != "say":
             reading = False
             continue
@@ -197,7 +202,10 @@ def reading_mask(ps, a, b):
                 reading = False
         elif SB.READ_CMD.search(p.get("text") or ""):
             reading = True
-    return masked
+    # 前後都是宣讀人員的主席段（LLM 沒改到標籤的宣讀，常是語音辨識迴圈）也算宣讀
+    rd = lambda j: a <= j <= b and ps[j].get("kind") in ("say", "reading") and re.match(r'宣讀人員\d*[：:]', ps[j].get("text") or "")
+    masked += [i for i in range(a + 1, b) if i not in masked and ps[i].get("speaker") == "主席" and rd(i - 1) and rd(i + 1)]
+    return sorted(masked)
 
 
 def process_sections_asr(ps, s, orgs):
