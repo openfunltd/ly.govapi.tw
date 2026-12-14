@@ -46,7 +46,7 @@ NEAR_SEC = 3.0
 
 # 大段宣告 → 假文件類型（順序＝優先）
 REGION_RULES = [
-    ("國是論壇", re.compile(r'進行國是論壇')),
+    ("國是論壇", re.compile(r'進行[^，。]{0,15}?國是論壇')),   # 「開始進行新春第一場的國是論壇」
     ("報告事項", re.compile(r'(?:進行|處理)(?:[原元]列)?報告事項')),
     ("施政質詢", re.compile(r'進行施政質詢|進行質詢事項|施政(?:方針|報告)[^。，]{0,12}質詢|繼續(?:進行)?(?:施政)?質詢|(?:繼續開會)?進行質詢|報告並備質詢|並備質詢|備質詢|繼續進行[^，。]{1,8}組(?:之)?質詢|進行[^，。]{1,8}組(?:之)?質詢')),
     ("總統彈劾案", re.compile(r'進行總統彈劾案事項|對彈劾案進行記名投票')),
@@ -56,8 +56,8 @@ REGION_RULES = [
     ("同意權行使", re.compile(r'進行同意權之行使')),
     ("討論事項", re.compile(r'(?:進行|進入|處理|回到|回頭)(?:討論事項|第[一二三四五六七八九十百\d]{1,4}案)|' + SP.R_BUDGET_CALL.pattern + r'|在進行討論事項之前|報告事項[^。，]{0,6}處理完畢')),
 ]
-# 這些句子雖含關鍵字但不是換大段（公報上也不是）
-REGION_NOT = re.compile(r'書面|列入紀錄|議程草案|議事日程|不(?:再)?處理|不進行|之前|以前|之後|如果|若|是否|請問|有無異議|下午|明天|下週|下次|星期|再行|稍後|休息後|休息之後|日程|議程|質詢事項|決定|決議')
+# 這些句子雖含關鍵字但不是換大段（公報上也不是）；「提議」：議程表決結果「…報告事項及對行政院長施政報告繼續質詢，照國眾兩黨提議通過」（院會-11-6-6）
+REGION_NOT = re.compile(r'提議|書面|列入紀錄|議程草案|議事日程|不(?:再)?處理|不進行|之前|以前|之後|如果|若|是否|請問|有無異議|下午|明天|下週|下次|星期|再行|稍後|休息後|休息之後|日程|議程|質詢事項|決定|決議')
 
 
 def load_ivod(iid):
@@ -317,6 +317,9 @@ def day_paras(ivods):
     return paras
 
 
+FORUM_END = re.compile(r'國是論壇[^。]{0,20}(?:完畢|告一段落|結束)')
+
+
 def region_of(text):
     """命中大段宣告、且命中處前後 10 字內沒有排除詞（「不處理臨時提案」「在進行討論事項之前」），就是這段的類型。
     不按標點切子句：ASR 長段常整段沒有標點。"""
@@ -346,11 +349,35 @@ def split_regions(paras):
         flat.append({**p, "text": head, "end": cut_t})
         flat.append({**p, "text": tail, "start": cut_t})
     paras = flat
+    # 國是論壇結束句跟休息後的開會在同一段（「…發言完畢…現在休息。好，我們現在請秘書長報告出席人數…」）：在「休息。」後拆開
+    flat = []
+    for p in paras:
+        m = FORUM_END.search(p["text"]) if p["label"] == "主席" and not is_reader(p["raw"]) else None
+        k = None
+        if m:
+            r = re.compile(r'休息[^。]{0,6}。').search(p["text"], m.end())
+            k = r.end() if r else None
+        if k is None or len(p["text"]) - k < 4:
+            flat.append(p); continue
+        head, tail = p["text"][:k], p["text"][k:]
+        cut_t = p["start"] + (p["end"] - p["start"]) * len(head) / max(len(p["text"]), 1)
+        flat.append({**p, "text": head, "end": cut_t})
+        flat.append({**p, "text": tail, "start": cut_t})
+    paras = flat
     cuts = []
+    after_forum = None
     for i, p in enumerate(paras):
-        if p["label"] != "主席" or is_reader(p["raw"]):
-            continue
-        r = region_of(p["text"][:160])
+        chair = p["label"] == "主席" and not is_reader(p["raw"])
+        r = region_of(p["text"][:160]) if chair else None
+        if after_forum == i:
+            # 國是論壇在主席宣告「國是論壇發言完畢…現在休息」就結束；休息後是開會（出席人數、議程），跟公報一樣歸到報告事項那份
+            after_forum = None
+            if cuts and cuts[-1][1] == "國是論壇" and r in (None, "國是論壇"):
+                r = "報告事項"
+        if chair and cuts and cuts[-1][1] == "國是論壇" and FORUM_END.search(p["text"]):
+            after_forum = i + 1
+        if not chair and r != "報告事項":
+            continue                                  # 休息後第一段不一定是主席（「在場人員：好，我們現在開始開會」）
         if r and (not cuts or cuts[-1][1] != r):
             cuts.append((i, r))
             if os.environ.get("ASR_DEBUG"):

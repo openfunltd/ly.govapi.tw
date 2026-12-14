@@ -99,6 +99,8 @@ PHASES = [
 # 質詢（C4/C5/C6）
 Q_CALL = re.compile(r'請([^，。\n]{2,60}?)(?:詢問|質詢|發言|諮詢)')   # 諮詢：總決算審核報告
 Q_JOINT = re.compile(r'聯合質詢')
+Q_CALL_BARE = re.compile(r'(?:^|[，。,])\s*(?:登記)?(?:最後一位|下一位|第[\d一二三四五六七八九十]+(?:位|號))?[，,]?\s*(?!謝謝|感謝|謝)([^，。、\s]{2,6}委員)\s*(?:發言|質詢)(?:。|$)')
+Q_CALL_COMMA = re.compile(r'([^，。、\s]{2,12}委員)[，,]\s*請(?:發言|質詢)')
 # 點名前的序號：「本日登記第二位」「登記第22號的」「今天最後一位」「下一位」
 Q_ORDINAL = re.compile(r'^(?:本日|今天|今日)?(?:登記)?(?:第[\d一二三四五六七八九十]+(?:位|號)|最後一位|下一位)?(?:的)?')
 Q_NAMELESS = re.compile(r'^(?:本日|今天|今日)?(?:登記)?(?:第[\d一二三四五六七八九十]+(?:位|號)|最後一位|下一位)(?:的)?委員$')
@@ -440,6 +442,23 @@ def sections_phase(paras):
                 cur = {"name": name, "start": idx, "anchor": t[:60]}
                 secs.append(cur)
                 break
+    # AI 版（假文件 ASR_）：主席點名沒轉錄到（或被分到委員名下），直接換另一位委員長篇發言，就從那裡切新段（院會-11-5-2、11-5-10）
+    if paras and str(paras[0].get("lcidc") or "").startswith("ASR_") and secs:
+        add = []
+        cur = None
+        starts = {x["start"] for x in secs}
+        for idx, p in enumerate(paras):
+            if idx in starts:
+                cur = None
+            if p.get("kind") != "say" or not p.get("speaker") or SP.role_of(p["speaker"]) != "legislator" or len(p["text"]) < 150:
+                continue
+            first = idx < secs[0]["start"] and not cur      # 第一個點名之前就有委員在講（點名句被分到委員名下）
+            if first or (cur and not _same_member(cur, p["speaker"])):
+                add.append({"name": p["speaker"], "start": idx, "kind": "質詢", "joint": False,
+                            "anchor": p["text"][:60], "member": True, "by_speaker": True})
+            cur = p["speaker"]
+        if add:
+            secs = sorted(secs + add, key=lambda x: x["start"])
     # 同一位委員相鄰兩次：公報「段落：質詢：○○」標記＋主席「請○○質詢」、或主席重點名（「請大家回座。請周陳委員秀霞質詢」）
     # 只留第一次（2026-10-02 全快取場次相鄰同名 181 處）
     dedup = []
@@ -494,6 +513,10 @@ def sections_questioning(paras):
                 continue                              # C6：書面質詢不佔 section
             # 「請今天最後一位委員質詢，請登記第22號的廖先翔委員質詢」：沒有名字的點名跳過，用同一句後面有名字的那個
             m = next((x for x in Q_CALL.finditer(t) if not Q_NAMELESS.match(x.group(1))), None)
+            if not m:
+                m = Q_CALL_COMMA.search(t)            # 「接下來登記最後一位，第四號，林倩綺委員，請發言」（院會-11-6-6 AI 版）
+            if not m:
+                m = Q_CALL_BARE.search(t)             # 「接下來登記最後一位，吳宗憲委員發言」「張智倫委員發言。」（AI 版沒聽到「請」）
             if m and re.search(r'答復|；|「|」|決議|閣員|各黨團|邀請|院會|就質詢', m.group(1)):
                 m = None                              # 不是點名：收尾句「請行政院…就未答復部分予以書面答復；…」、
                                                       # 「請院長、閣員就質詢的範圍來答復」、「請各黨團推派代表發言」、提案內文
@@ -505,6 +528,23 @@ def sections_questioning(paras):
                     continue                          # 「…張智倫委員準備」是提醒下一位，不是點名（2026-12-14 掃 2026 院會 13 場）
                 secs.append({"name": who[:40], "start": idx, "kind": "質詢",
                              "joint": joint, "anchor": t[:60], "member": "委員" in who})
+    # AI 版（假文件 ASR_）：主席點名沒轉錄到（或被分到委員名下），直接換另一位委員長篇發言，就從那裡切新段（院會-11-5-2、11-5-10）
+    if paras and str(paras[0].get("lcidc") or "").startswith("ASR_") and secs:
+        add = []
+        cur = None
+        starts = {x["start"] for x in secs}
+        for idx, p in enumerate(paras):
+            if idx in starts:
+                cur = None
+            if p.get("kind") != "say" or not p.get("speaker") or SP.role_of(p["speaker"]) != "legislator" or len(p["text"]) < 150:
+                continue
+            first = idx < secs[0]["start"] and not cur      # 第一個點名之前就有委員在講（點名句被分到委員名下）
+            if first or (cur and not _same_member(cur, p["speaker"])):
+                add.append({"name": p["speaker"], "start": idx, "kind": "質詢", "joint": False,
+                            "anchor": p["text"][:60], "member": True, "by_speaker": True})
+            cur = p["speaker"]
+        if add:
+            secs = sorted(secs + add, key=lambda x: x["start"])
     # 同一位委員相鄰兩次：公報「段落：質詢：○○」標記＋主席「請○○質詢」、或主席重點名（「請大家回座。請周陳委員秀霞質詢」）
     # 只留第一次（2026-10-02 全快取場次相鄰同名 181 處）
     dedup = []
@@ -1196,7 +1236,7 @@ FILLER_NAME = "（程序／表決）"
 FILLER_BY_KIND = {"總預算案": "（階段未判定）", "施政質詢": "（點名之外）", "國是論壇": "（點名之外）",
                   "專案報告質詢": "（點名之外）", "總預算案報告質詢": "（點名之外）"}
 OPENING_NAME = "開場"
-FORUM_START = re.compile(r'^(?:報告院會[，,]\s*)?(?:現在)?(?:開始)?進行國是論壇')
+FORUM_START = re.compile(r'^(?:報告院會[，,]\s*)?(?:我們)?(?:現在)?(?:開始)?進行[^，。]{0,15}?國是論壇')
 
 
 def unplaced_keys(sessions):
