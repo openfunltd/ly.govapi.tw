@@ -94,7 +94,7 @@ def name_keys(name):
     return {k for k in keys if len(k) >= 2}
 
 
-CALL = re.compile(r'請|邀請|有請|(?:接下來|下一位|再來)[^。]{0,12}(?:發言|報告)的?(?:是|為)')
+CALL = re.compile(r'請|邀請|有請|(?:接下來|下一位|再來)[^。]{0,12}(?:發言|報告)的?(?:是|為)|(?:接下來|下一位|再來)[^。，]{0,4}由')
 
 
 # ───────────────────────── section 切分 ─────────────────────────
@@ -110,7 +110,53 @@ def paragraphs(docs):
 RESPONSE_CALL = re.compile(r'請[^。]{0,40}(?:說明|答復|答覆|回應|回答|補充)')
 
 
-ASR_CALL_NAME = re.compile(r'請(?:接下來)?([^，。？！]{2,40}?)(?:來)?(?:發言|報告|說明|分享)')
+ASR_CALL_NAME = re.compile(r'(?:請|麻煩|(?:接下來|下一位|再來)[^。，]{0,4}由)(?:接下來)?([^，。？！]{2,40}?)(?:來)?(?:發言|報告|說明|分享)')
+# 「接下來我們請，東華大學民主發展，跟社工系的教授，陳章培倫教授。」：句尾沒有「發言」，以職稱收尾；段名取最後一個逗號後
+ASR_CALL_TITLE = re.compile(r'(?:請|有請)([^。？！]{2,60}(?:教授|研究員|理事長|秘書長|執行長|律師|主任|召集人|委員|部長|次長|署長|局長|處長|司長|主委|代表|法官|院長))(?:來)?(?:發言|報告|說明|分享)?(?=[。，,！]|$)')
+
+
+def asr_call_name(t):
+    m = ASR_CALL_NAME.search(t)
+    nm = m.group(1) if m else None
+    if not nm:
+        m = ASR_CALL_TITLE.search(t)
+        nm = re.split(r'[，,、]', m.group(1))[-1] if m else None
+    if nm:
+        nm = re.sub(r'^(?:接下來|再來|下一位|有請|請|我們|歡迎|的)+', '', nm.strip())
+    return nm or None
+
+
+REST = re.compile(r'(?:現在|我們)?休息[^。]{0,6}分鐘|現在休息')
+RESUME = re.compile(r'繼續(?:來)?開會|現在繼續|會議繼續|繼續進行|我們繼續')
+
+
+def _asr_breaks(secs):
+    """AI 逐字稿：主席宣布休息到「繼續開會」之間錄到的是現場閒聊、合照（公報沒有這段），獨立成「（休息）」段，
+    不算進休息前最後一位發言者（2026-12-14 公聽會-2026120178）。"""
+    while True:
+        flat = [(si, p) for si, x in enumerate(secs) for p in x["paras"]]
+        chair = lambda p: p["speaker"] == "主席" and p["kind"] == "say"
+        k1 = next((k for k, (si, p) in enumerate(flat) if chair(p) and REST.search(p["text"])
+                   and not any(x[1] is p for x in getattr(_asr_breaks, "done", []))), None)
+        if k1 is None:
+            break
+        k2 = next((k for k in range(k1 + 1, len(flat)) if chair(flat[k][1]) and RESUME.search(flat[k][1]["text"])), None)
+        _asr_breaks.done = getattr(_asr_breaks, "done", []) + [flat[k1]]
+        if k2 is None or k2 - k1 < 2:
+            continue
+        # 「楊教授發言以後，我們休息十分鐘」是預告，之後還有人長篇發言；
+        # 開場宣告「上午十時三十分休息十分鐘」也一樣；真的休息時錄到的只有零碎閒聊，中間有人講超過 500 字就不算
+        if any(p["kind"] == "say" and p["speaker"] != "主席" and len(p["text"]) > 500 for _, p in flat[k1 + 1:k2]):
+            continue
+        moved = [p for _, p in flat[k1 + 1:k2]]
+        mid = {id(p) for p in moved}
+        for x in secs:
+            x["paras"] = [p for p in x["paras"] if id(p) not in mid]
+        at = flat[k1][0] + 1
+        secs.insert(at, {"name": "（休息）", "role": "procedural", "call": "", "paras": moved})
+        secs = [x for x in secs if x["paras"]]
+    _asr_breaks.done = []
+    return secs
 
 
 def sections(ps, asr=False):
@@ -151,9 +197,16 @@ def sections(ps, asr=False):
         if p["kind"] == "say" and p["new"] and spk and spk != "主席" and cur["name"] != "（結論）":
             called = next((c for c in reversed(chair_run) if CALL.search(c["text"])), None)
             # 名字要出現在主席「請…」那一句裡才算點名（避免主席開場白恰好提到「陳委員」就被當成點名）
-            hit = bool(called) and any(re.search(r'請[^。？！]{0,50}' + re.escape(k), called["text"])
+            # 點名可能分在主席連續講的幾段（「我們先請陳冠廷立法委員來發言…」「冠廷委員請。」），一起看
+            run_text = "".join(c["text"] for c in chair_run) if called else ""
+            hit = bool(called) and any(re.search(r'(?:請|麻煩|歡迎)[^。？！]{0,50}' + re.escape(k), run_text)
+                                       # 「下一位林昭禎研究員」「下一位是…姚光祖秘書長」
+                                       or re.search(r'(?:下一位|最後一位)[^。？！]{0,40}' + re.escape(k), run_text)
                                        # 「接下來第2位發言的是姚孟昌教授」：沒有「請」字的點名
                                        or re.search(r'(?:接下來|下一位|再來)[^。]{0,12}(?:發言|報告)的?(?:是|為)[^。？！]{0,20}' + re.escape(k), called["text"])
+                                       # 「洪毓祥委員請發言」：名字在「請」前面；「接下來由蘇偉倫副理事長」：用「由」點名
+                                       or re.search(re.escape(k) + r'[^，。？！]{0,6}請(?:發言|質詢|報告)', called["text"])
+                                       or re.search(r'(?:接下來|下一位|再來)[^。，]{0,4}由[^。？！]{0,30}' + re.escape(k), called["text"])
                                        for k in name_keys(spk))
             if p["text"].startswith(("（在席位上）", "(在席位上)")):
                 hit = False            # 在席位上的插話，不是被點名上台
@@ -164,9 +217,14 @@ def sections(ps, asr=False):
             if asr and called and not p["text"].startswith(("（在席位上）", "(在席位上)")) \
                     and not any(k in called["text"] for k in name_keys(spk)):
                 # AI 逐字稿：語者辨識常把專家認成別人或「在場人員」，名字對不上；改信主席的點名句，段名取點名句裡的人
-                mm = ASR_CALL_NAME.search(called["text"])
-                if mm and not RESPONSE_CALL.search(called["text"]):
-                    hit, asr_name = True, mm.group(1)
+                nm = asr_call_name(called["text"])
+                # 標籤已經是立委、點名的也是委員：AI 修正版的標籤是 LLM 對過內容的，信標籤（2026-12-14 公聽會-2026120922
+                # 主席念「伍麗華委員」、上台的是范雲）
+                if nm and "委員" in nm and role(spk, "") == "legislator":
+                    nm = None
+                    hit = True
+                if nm and not RESPONSE_CALL.search(called["text"]):
+                    hit, asr_name = True, nm
             phase_ann = any(phase_of_text(c["text"]) for c in chair_run)
             answering = (hit and cur["role"] == "legislator" and RESPONSE_CALL.search(called["text"])
                          and role(spk, called["text"]) == "official" and not phase_ann)
@@ -178,6 +236,11 @@ def sections(ps, asr=False):
                 # 之前的（例如「謝謝○○」的點評）留在前一位
                 start = next((c for c in chair_run if phase_of_text(c["text"]) or c is called), None)
                 moved = []
+                if (asr and start is not None and cur["name"] == "（開場）" and cur["paras"] and cur["paras"][0] is start
+                        and len(start["text"]) > 300):
+                    # AI 逐字稿：主席開場白跟第一個點名常在同一段（公聽-2026120178「今天是第七場公聽會…接下來請黃崇祐研究員」），
+                    # 整段搬走開場就空了；長段留在開場
+                    start = None
                 if start is not None and start in cur["paras"]:
                     k = cur["paras"].index(start)
                     moved, cur["paras"] = cur["paras"][k:], cur["paras"][:k]
@@ -187,6 +250,8 @@ def sections(ps, asr=False):
             chair_run = []
         cur["paras"].append(p)
     secs = [s for s in secs if s["paras"]]
+    if asr:
+        secs = _asr_breaks(secs)
     # 開場裡、第一位被正式點名的人之前，如果有非主席的人插話（在席位上抗議、要求程序發言），
     # 從第一句插話起另成「（程序發言）」段（2026-09-21 James：程序發言不能算進第一輪；自經區公聽會實測）
     if secs and secs[0]["name"] == "（開場）":
