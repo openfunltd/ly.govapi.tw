@@ -150,6 +150,9 @@ class SeqMap:
         """block 對到的發言編號；block 拆成多則時，用段落文字 text 找它在哪一則"""
         self.load(lcidc)
         lines = self.lines[lcidc]
+        # parser 合成的「段落：質詢：○○：9:00」標記沒有對應的發言；它的行號跟前一個 block 一樣，對下去會把前一則算進這段
+        if text and str(text).startswith("段落："):
+            return None
         if block_idx is None or block_idx >= len(lines):
             return None
         bs = self.speech[lcidc].get(lines[block_idx]) or []

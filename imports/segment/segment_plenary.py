@@ -99,6 +99,9 @@ PHASES = [
 # 質詢（C4/C5/C6）
 Q_CALL = re.compile(r'請([^，。\n]{2,60}?)(?:詢問|質詢|發言|諮詢)')   # 諮詢：總決算審核報告
 Q_JOINT = re.compile(r'聯合質詢')
+# 點名前的序號：「本日登記第二位」「登記第22號的」「今天最後一位」「下一位」
+Q_ORDINAL = re.compile(r'^(?:本日|今天|今日)?(?:登記)?(?:第[\d一二三四五六七八九十]+(?:位|號)|最後一位|下一位)?(?:的)?')
+Q_NAMELESS = re.compile(r'^(?:本日|今天|今日)?(?:登記)?(?:第[\d一二三四五六七八九十]+(?:位|號)|最後一位|下一位)(?:的)?委員$')
 R_Q_END = re.compile(r'(?:質詢|詢答)(?:均已|已)?(?:全部)?(?:完畢|結束)|國是論壇[^。]{0,8}(?:告一段落|完畢|結束)|均已發言完畢|都已經發言完畢|散會')
 Q_WRITTEN = re.compile(r'書面質詢')
 SEG_Q = re.compile(r'^段落[：:]質詢[：:](.{2,14}?)[：:]')
@@ -465,6 +468,9 @@ def _same_member(a, b):
         x = re.sub(r'^(?:登記)?(?:第[\d一二三四五六七八九十]+位|最後一位|下一位)', '', x or "")
         return re.sub(r'[\s（(].*$|質詢$|委員', '', x)
     na, nb = norm(a), norm(b)
+    if na and nb and min(len(na), len(nb)) == 1:
+        # 只有姓的「王委員」夾在「王育敏委員」「王委員育敏」中間（院會-11-5-5）：姓相同就算同一位
+        return max(na, nb, key=len).startswith(min(na, nb, key=len))
     return bool(na) and na == nb
 
 
@@ -486,14 +492,17 @@ def sections_questioning(paras):
             t = p["text"]
             if Q_WRITTEN.search(t):
                 continue                              # C6：書面質詢不佔 section
-            m = Q_CALL.search(t)
+            # 「請今天最後一位委員質詢，請登記第22號的廖先翔委員質詢」：沒有名字的點名跳過，用同一句後面有名字的那個
+            m = next((x for x in Q_CALL.finditer(t) if not Q_NAMELESS.match(x.group(1))), None)
             if m and re.search(r'答復|；|「|」|決議|閣員|各黨團|邀請|院會|就質詢', m.group(1)):
                 m = None                              # 不是點名：收尾句「請行政院…就未答復部分予以書面答復；…」、
                                                       # 「請院長、閣員就質詢的範圍來答復」、「請各黨團推派代表發言」、提案內文
             if m:
                 who = m.group(1)
                 joint = bool(Q_JOINT.search(t))       # C5：聯合質詢算一個 section
-                who = re.sub(r'^(?:登記)?(?:第[\d一二三四五六七八九十]+位|最後一位|下一位)', '', who)
+                who = Q_ORDINAL.sub('', who)
+                if re.search(r'準備$', who):
+                    continue                          # 「…張智倫委員準備」是提醒下一位，不是點名（2026-12-14 掃 2026 院會 13 場）
                 secs.append({"name": who[:40], "start": idx, "kind": "質詢",
                              "joint": joint, "anchor": t[:60], "member": "委員" in who})
     # 同一位委員相鄰兩次：公報「段落：質詢：○○」標記＋主席「請○○質詢」、或主席重點名（「請大家回座。請周陳委員秀霞質詢」）
@@ -524,6 +533,9 @@ def _same_member(a, b):
         x = re.sub(r'^(?:登記)?(?:第[\d一二三四五六七八九十]+位|最後一位|下一位)', '', x or "")
         return re.sub(r'[\s（(].*$|質詢$|委員', '', x)
     na, nb = norm(a), norm(b)
+    if na and nb and min(len(na), len(nb)) == 1:
+        # 只有姓的「王委員」夾在「王育敏委員」「王委員育敏」中間（院會-11-5-5）：姓相同就算同一位
+        return max(na, nb, key=len).startswith(min(na, nb, key=len))
     return bool(na) and na == nb
 
 
@@ -1299,6 +1311,32 @@ def fill_unplaced(sessions):
     return added
 
 
+def trim_unsectioned(sessions):
+    """沒有細分段的單元（網站上整個單元算一段、涵蓋全部 _paras）扣掉已經屬於其他單元細分段的段落；
+    扣完沒有口說發言就整個拿掉。回傳扣掉的段數。（2026-12-14 掃 2026 院會：院會-11-6-1 報告事項收了院長施政報告、
+    院會-11-6-2 討論事項收了整份下午質詢的文件）"""
+    covered = set()
+    for y in sessions:
+        yps = y.get("_paras") or []
+        for sc in y.get("sections") or []:
+            covered |= {(p.get("lcidc"), p["i"]) for p in yps[sc.get("start", 0):sc.get("end", len(yps) - 1) + 1]}
+    n, drop = 0, []
+    for x in sessions:
+        ps = x.get("_paras") or []
+        if x.get("sections") or not ps or x["kind"] == "unread":
+            continue
+        keep = [p for p in ps if (p.get("lcidc"), p["i"]) not in covered]
+        if len(keep) == len(ps):
+            continue
+        n += len(ps) - len(keep)
+        x["_paras"] = keep
+        if not any(is_speech(p) for p in keep):
+            drop.append(x)
+    for x in drop:
+        sessions.remove(x)
+    return n
+
+
 OUTSIDE_NAME = "（區段外）"
 
 
@@ -1943,6 +1981,30 @@ def agenda_sessions(sessions):
         idx = list(range(n0, fc))
         if not idx:
             continue
+        # 這些段跟別的單元重疊的部分先修掉（院會-11-5-6：討論事項的「開場／未宣告案次的部分」把整個報告事項 400 則又收一次）
+        covered = set()
+        for y in sessions:
+            if y is x:
+                continue
+            yps, ysecs = y.get("_paras") or [], y.get("sections") or []
+            rngs = [(sc.get("start", 0), sc.get("end", len(yps) - 1)) for sc in ysecs] or [(0, len(yps) - 1)]
+            for a0, b0 in rngs:
+                covered |= {(p.get("lcidc"), p["i"]) for p in yps[a0:b0 + 1]}
+        gone = set()
+        for n in idx:
+            sec = secs[n]
+            while sec["start"] <= sec["end"] and (ps[sec["start"]].get("lcidc"), ps[sec["start"]]["i"]) in covered:
+                sec["start"] += 1
+            while sec["end"] >= sec["start"] and (ps[sec["end"]].get("lcidc"), ps[sec["end"]]["i"]) in covered:
+                sec["end"] -= 1
+            if sec["start"] > sec["end"]:
+                gone.add(n)
+        if gone:
+            x["sections"] = secs = [sec for n, sec in enumerate(secs) if n not in gone]
+            fc -= len(gone)
+            idx = [n for n in range(fc) if R_PRE_NAME.match(secs[n].get("name", "")) and n >= n0]
+            if not idx:
+                continue
         rng = [p for n in idx for p in ps[secs[n]["start"]:secs[n]["end"] + 1]]
         chair = lambda p: p["kind"] == "say" and p["speaker"] == "主席"
         kq = next((k for k, p in enumerate(rng) if chair(p) and R_QA_GO.search(p["text"])), None)
@@ -2258,17 +2320,29 @@ def segment_coarse(meet_id, keep_paras=False):
     if ma or mb or mm:
         notes.append(f"【議事日程／抽出動議】開會到報告事項前 {ma} 段拉成「議事日程／開會」單元；討論事項前的變更議程 {mb} 段拉成獨立單元；"
                      f"{mm} 段交接句併進第一案")
+    nt = trim_unsectioned(sessions)
+    if nt:
+        notes.append(f"【重疊】沒有細分段的單元扣掉已經屬於其他單元的 {nt} 段（院會-11-6-2 的討論事項收了整份下午質詢的文件）")
     still = unplaced_keys(sessions)
     left = len({(p.get("lcidc"), p["i"]) for x in sessions for p in (x.get("_paras") or [])
                 if (p.get("lcidc"), p["i"]) in still and is_speech(p)})
     if left:
         notes.append(f"⚠【仍看不到】有 {left} 段發言補不進任何單元")
+    # 單元照開會順序排：國是論壇（含開場）最前，其餘照單元第一段在公報裡的位置（文件編號、段序）。
+    # 原本照紀錄類型的處理順序（質詢先、報告事項後），院會-11-5-1 的總質詢排到開會、報告事項前面（2026-12-14）
+    def pos(x):
+        ps = x.get("_paras") or []
+        secs = x.get("sections") or []
+        k = min((s.get("start", 0) for s in secs), default=0) if secs else 0
+        p = ps[k] if k < len(ps) else (ps[0] if ps else None)
+        return (p.get("lcidc") or "~", p.get("i", 0)) if p else ("~", 0)
+    order = {id(x): (0 if x.get("order_hint") == "first" else 1, pos(x)) for x in sessions}
     for x in sessions:
         if not keep_paras:             # 閱覽器（write_viewer）要逐段文字
             x.pop("_paras", None)
         x.pop("_short", None)
         x.pop("_lcs", None)
-    sessions.sort(key=lambda x: 0 if x.get("order_hint") == "first" else 1)
+    sessions.sort(key=lambda x: order[id(x)])
     return {"meet_id": meet_id, "meet_type": "院會", "mode": "coarse",
             "記錄數": len(recs), "sessions": sessions, "notes": notes}
 
