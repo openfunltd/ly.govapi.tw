@@ -191,6 +191,33 @@ foreach ($list_files as $file) {
 // 開放資料 41 的公報目錄沒收「修憲委員會」這一類（例：1157801 第 159-260 頁修憲委員會公聽會（第4場），目錄從第 7 筆跳到第 9 筆），
 // 從 ppg 公報網頁（gazette-detail-html）補回：頁次沒被任何目錄項目涵蓋、標題是修憲委員會公聽會的項目，
 // 議程編號取「前一筆」的下一號（要剛好是空號才補），文件照網頁上的 WORD 連結。
+// 網頁目錄沒有開會日期，從公報全文（gazette-txt）同一場的紀錄開頭「時　　間　中華民國104年4月9日…」取；
+// 用「第○場」對同一場，全文還沒轉出來就先留空，下次跑再補
+$hearing_dates = function ($gazette_id, $title) {
+    $txt_file = __DIR__ . "/gazette/gazette-txt/{$gazette_id}.txt";
+    if (!file_exists($txt_file) or !preg_match('#第(\d+)場#u', $title, $m)) {
+        return [];
+    }
+    $no = $m[1];
+    $lines = explode("\n", str_replace("\x0c", '', file_get_contents($txt_file)));
+    foreach ($lines as $i => $line) {
+        $line = preg_replace('#\s+#u', '', $line);
+        if (!preg_match('#^立法院第\d+屆修憲委員會公聽會[（(]?第(\d+)場[）)]?會議紀錄$#u', $line, $m) or $m[1] != $no) {
+            continue;
+        }
+        for ($j = $i + 1; $j < min($i + 6, count($lines)); $j ++) {
+            $l = preg_replace('#\s+#u', '', $lines[$j]);
+            if (strpos($l, '時間') !== 0) {
+                continue;
+            }
+            preg_match_all('#(\d+)年(\d+)月(\d+)日#u', $l, $mm, PREG_SET_ORDER);
+            return array_map(function ($d) {
+                return sprintf('%04d-%02d-%02d', 1911 + $d[1], $d[2], $d[3]);
+            }, $mm);
+        }
+    }
+    return [];
+};
 $gazette_agendas = [];
 foreach ($agendas as $agenda) {
     $gazette_agendas[$agenda['gazette_id']][] = $agenda;
@@ -267,7 +294,7 @@ foreach ($gazette_agendas as $gazette_id => $list) {
             'meetingTimes' => null,
             'agendaNo' => $agenda_no,
             'agendaType' => 3,  // 委員會紀錄
-            'meetingDate' => [],
+            'meetingDate' => $hearing_dates($gazette_id, $title),
             'subject' => $title,
             'pageStart' => $page_start,
             'pageEnd' => $page_end,
