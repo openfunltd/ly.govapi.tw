@@ -35,8 +35,6 @@ foreach ($obj->hits->hits as $hit) {
         // 源頭 doc 損壞，無法轉換，跳過整個檔案
         $broken_docs = [
             'LCIDC01_1056401_00006.doc',
-            'LCIDC01_1150402_00002.doc', // OLE2 Can't read SAT
-            'LCIDC01_1151201_00004.doc', // OLE2 Can't read SAT
             'LCIDC01_1156904_00001.doc', // 404：communique1/work 不存在此黨團協商文件
         ];
         if (in_array($docfilename, $broken_docs)) {
@@ -44,7 +42,7 @@ foreach ($obj->hits->hits as $hit) {
         }
 
         $docfilepath = __DIR__ . "/docfile/{$docfilename}";
-        if (!file_exists($docfilepath) or filesize($docfilepath) < 1000) {
+        $download_doc = function () use ($docfilepath, $docUrl, $source) {
             system(sprintf("curl --user-agent %s -4 -o %s %s",
                 escapeshellarg('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/58.0.3029.110 Safari/537.3'),
                 escapeshellarg(__DIR__ . "/tmp.doc"), escapeshellarg($docUrl)), $ret);
@@ -54,6 +52,9 @@ foreach ($obj->hits->hits as $hit) {
             }
             copy(__DIR__ . "/tmp.doc", $docfilepath);
             unlink(__DIR__ . "/tmp.doc");
+        };
+        if (!file_exists($docfilepath) or filesize($docfilepath) < 1000) {
+            $download_doc();
         }
 
         $agenda_html_path = __DIR__ . "/agenda-html/{$docfilename}.html";
@@ -69,10 +70,26 @@ foreach ($obj->hits->hits as $hit) {
         }
         if (!file_exists(__DIR__ . "/agenda-tikahtml/{$docfilename}.html") or filesize(__DIR__ . "/agenda-tikahtml/{$docfilename}.html") < 1000){
             error_log("tika " . $docfilename);
-            $cmd = sprintf("env https_proxy= curl -T %s -H %s -H 'Accept: text/html' https://tika.api.openfun.dev/tika > %s", escapeshellarg($docfilepath), escapeshellarg('X-Api-Key: ' . getenv('OPENFUN_API_KEY')), escapeshellarg(__DIR__ . '/tmp.txt'));
-            system($cmd, $ret);
-            if ($ret) {
-                throw new Exception('tika failed');
+            // tika 422 = doc 無法解析。本機的可能是立法院換檔前的舊檔（下載過就不會再抓），刪掉重新下載一次再轉；還是 422 就跳過
+            for ($try = 0; $try < 2; $try ++) {
+                $cmd = sprintf("env https_proxy= curl -s -o %s -w '%%{http_code}' -T %s -H %s -H 'Accept: text/html' https://tika.api.openfun.dev/tika", escapeshellarg(__DIR__ . '/tmp.txt'), escapeshellarg($docfilepath), escapeshellarg('X-Api-Key: ' . getenv('OPENFUN_API_KEY')));
+                $http_code = intval(exec($cmd, $_out, $ret));
+                if ($ret) {
+                    throw new Exception('tika failed');
+                }
+                if ($http_code != 422) {
+                    break;
+                }
+                unlink(__DIR__ . '/tmp.txt');
+                if ($try == 0) {
+                    error_log("tika 422，重新下載 doc: " . $docfilename);
+                    unlink($docfilepath);
+                    $download_doc();
+                }
+            }
+            if ($http_code == 422) {
+                error_log("tika 轉檔失敗（doc 損壞 HTTP 422，已重新下載）: " . $docfilename);
+                continue;
             }
             rename(__DIR__ . '/tmp.txt', __DIR__ . "/agenda-tikahtml/{$docfilename}.html");
         }

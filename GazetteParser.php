@@ -1346,9 +1346,17 @@ class GazetteParser
                     strpos($tmp_content, '502 Bad Gateway') !== false
                 );
                 if ($tika_http_code == 422) {
-                    // doc 本身損壞（OLE2/format 無法解析），重試沒有意義
+                    // doc 無法解析（OLE2 Can't read SAT 等）。本機留的可能是立法院換檔前的舊檔
+                    // （下載過就不會再抓），先刪掉重新下載一次；重抓後還是 422 才算源頭損壞
                     unlink(__DIR__ . '/tmp.txt');
-                    throw new Exception("tika 轉檔失敗（doc 損壞 HTTP 422）: " . $doc_file);
+                    static $redownloaded = [];
+                    if (!isset($redownloaded[$filename])) {
+                        $redownloaded[$filename] = true;
+                        error_log("tika 422，重新下載 doc: " . $doc_file);
+                        unlink($doc_file);
+                        return self::getAgendaDocHTMLs($agenda, $retry);
+                    }
+                    throw new Exception("tika 轉檔失敗（doc 損壞 HTTP 422，已重新下載）: " . $doc_file);
                 }
                 if (strlen($tmp_content) < 10 || $tika_is_transient) {
                     // tika server 暫時性故障，重試（不刪 doc）
