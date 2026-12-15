@@ -37,7 +37,7 @@ import lyapi_es  # noqa: E402
 IVOD_DIR = os.path.join(HERE, '..', 'ivod')
 STATE_DIR = os.path.join(HERE, 'speech-state')
 OUT_DIR = os.path.join(HERE, 'speech-time-align')
-VERSION = 2
+VERSION = 3
 
 QLEN = 40            # 每則發言拿開頭幾個字去找
 WIN_SEC = 2400       # 定錨後往後找的視窗
@@ -49,6 +49,9 @@ TH_REANCHOR = 0.7    # 視窗外重新定錨
 WEAK_LEN = 30        # 短於這個字數、或相似度低於 WEAK_SC 的對齊點是「弱定錨」：
 WEAK_SC = 0.8        #   後面的長句若在它之前對得上，就判定它對錯（主席「謝謝○委員」這類制式句常跳到後面）
 WEAK_MAX_DROP = 2
+GAP_NARROW = 180     # 第二輪：前後對齊點相隔 3 分鐘以內的夾縫放寬門檻
+TH_GAP = 0.35
+TH_GAP_SHORT = 0.55
 SPOKEN = ('發言', '主席程序')
 
 S2T = opencc.OpenCC('s2t')
@@ -206,7 +209,85 @@ def align_doc(docs, tl):
             spos, weak = pos, []
         else:
             weak.append(d['seq'])
+    fill_gaps(docs, tl, out)
     return out
+
+
+def fill_gaps(docs, tl, out):
+    """第二輪：沒對到的發言夾在前後兩個對齊點之間，只在這段範圍內重找。
+    範圍已經被前後對齊點限縮，門檻可以放寬；同一段夾縫裡的候選位置要依序遞增，取相似度總和最大的組合。
+    文件開頭、結尾（只有一邊有對齊點）往外找一個視窗，用原本的門檻。"""
+    n = len(tl.text)
+    spoken = []
+    for d in docs:
+        if d.get('kind') not in SPOKEN:
+            continue
+        c = clean(d.get('text'))
+        # 院會報告事項「項目：○○函…」一併宣讀、實際沒念，放寬門檻會對到別處
+        if len(c) >= 4 and not (d.get('text') or '').startswith('項目：'):
+            spoken.append((d['seq'], c))
+    k = 0
+    while k < len(spoken):
+        if spoken[k][0] in out:
+            k += 1
+            continue
+        j = k
+        while j < len(spoken) and spoken[j][0] not in out:
+            j += 1
+        run = spoken[k:j]                    # 連續沒對到的一串
+        pa = out[spoken[k - 1][0]][0] if k > 0 else None
+        pb = out[spoken[j][0]][0] if j < len(spoken) else None
+        if pa is None and pb is None:
+            break
+        if pa is not None and pb is not None:
+            lo, hi = pa + 1, pb
+            narrow = tl.times[pb] - tl.times[pa] <= GAP_NARROW
+        elif pa is None:
+            lo, hi = bisect.bisect_left(tl.times, tl.times[pb] - WIN_SEC), pb
+            narrow = False
+        else:
+            lo, hi = pa + 1, bisect.bisect_right(tl.times, tl.times[pa] + WIN_SEC)
+            narrow = False
+        k = j
+        if hi - lo < 2:
+            continue
+        cands = []                           # (seq, 位置, 相似度)
+        for seq, c in run:
+            best = (None, 0.0, 0)
+            for off in (0, QLEN, 2 * QLEN):
+                q = c[off:off + QLEN]
+                if len(q) < 6 and off:
+                    break
+                if len(q) < 4:
+                    break
+                p, sc = tl.locate(q, lo, hi)
+                if p is not None and sc > best[1]:
+                    best = (max(p - off, 0), sc, len(q))
+                if best[1] >= 0.7:
+                    break
+            p, sc, ql = best
+            if narrow:
+                need = TH_GAP if ql >= 16 else TH_GAP_SHORT
+            else:
+                need = TH if ql >= 16 else TH_SHORT
+            if p is not None and sc >= need and lo <= p < hi:
+                cands.append((seq, p, sc))
+        # 依序遞增、相似度總和最大
+        m = len(cands)
+        if not m:
+            continue
+        best_sum = [c[2] for c in cands]
+        prev = [-1] * m
+        for a in range(m):
+            for b in range(a):
+                if cands[b][1] < cands[a][1] and best_sum[b] + cands[a][2] > best_sum[a]:
+                    best_sum[a] = best_sum[b] + cands[a][2]
+                    prev[a] = b
+        a = max(range(m), key=lambda x: best_sum[x])
+        while a >= 0:
+            seq, p, sc = cands[a]
+            out[seq] = (min(p, n - 1), sc)
+            a = prev[a]
 
 
 # ───────────────────────── 輸入 ─────────────────────────
