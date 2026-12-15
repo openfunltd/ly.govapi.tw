@@ -11,6 +11,7 @@ if (!$term) {
 
 foreach ([
     'gazette.php',
+    'gazette-ppg.php',  // 開放資料 41 漏收的公報目錄（整冊、冊裡漏項目、修憲委員會）從 ppg 公報網頁補，要在 gazette.php 之後、crawl-doc 之前
     'gazette/crawl.php',
     'gazette/crawl-doc.php',
     'gazette/parse-vote.php',
