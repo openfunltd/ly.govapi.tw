@@ -157,8 +157,9 @@ def speaker_signup(m):
         for line in t[i:].splitlines() if i >= 0 else []:
             q = re.match(r'^\s*\d{4}\s+(\S+)\s*$', line)
             if q:
-                if q.group(1) not in names:
-                    names.append(q.group(1))
+                nm = re.sub(r'[（(][^）)]*[）)]$', '', q.group(1))      # 「陳冠廷(書面)」：書面發言
+                if nm and nm not in names:
+                    names.append(nm)
             elif line.strip() == ":::":
                 break
     return names
