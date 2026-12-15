@@ -23,6 +23,32 @@ $transnumber = function($s) {
     return intval($s);
 };
 
+// 公聽會名稱對不上 meet 的舊資料：公報議程編號 → meet_id，寫死在這裡，不為少數特例改 LYLib::findHearingMeet 的比對規則
+// （公報目錄沒有開會日期，名稱寫法又跟會議資料不同，例如公報「公聽會第1場」、會議資料「公聽會（第 1 場）」）
+$hearing_map = [
+    '1112901_00005' => '公聽會-2022011001', // 第10屆修憲委員會公聽會第1場
+    '1112901_00007' => '公聽會-2022011207', // 第10屆修憲委員會公聽會第2場
+];
+$hearing_by_map = function($agenda_id) use ($hearing_map) {
+    if (!isset($hearing_map[$agenda_id])) {
+        return null;
+    }
+    $ret = Elastic::dbQuery('/{prefix}meet/_doc/' . urlencode($hearing_map[$agenda_id]), 'GET');
+    if (!($ret->found ?? false)) {
+        throw new Exception("對照表的 {$hearing_map[$agenda_id]} 不存在");
+    }
+    $meet = $ret->_source;
+    $obj = new StdClass;
+    $obj->id = $meet->meet_id;
+    $obj->type = '公聽會';
+    $obj->term = intval($meet->term);
+    $obj->sessionPeriod = isset($meet->sessionPeriod) ? intval($meet->sessionPeriod) : null;
+    $obj->title = $meet->title;
+    $obj->committees = (array)($meet->committees ?? []);
+    $obj->tmpMeeting = null;
+    return $obj;
+};
+
 $start = date('Y');
 for ($y = $start; $y >= 2012; $y --) {
     if (getenv('year') and $y < getenv('year')) {
@@ -87,10 +113,15 @@ for ($y = $start; $y >= 2012; $y --) {
                     try {
                         $key = basename($txtfile, '.txt') . '_' . $transnumber($pm[1]) . '_' . $transnumber($pm[2]);
                         $dates = $agendas[$key]->meetingDate ?? [];
+                        if (isset($agendas[$key])) {
+                            $meet_obj = $hearing_by_map($agendas[$key]->agenda_id);
+                        }
                     } catch (Exception $e) {
                     }
                 }
-                $meet_obj = LYLib::findHearingMeet($speech->meet_name, $dates);
+                if (!$meet_obj) {
+                    $meet_obj = LYLib::findHearingMeet($speech->meet_name, $dates);
+                }
             }
             if (!$meet_obj) {
                 error_log("找不到 {$speech->meet_name}");
@@ -160,7 +191,8 @@ for ($y = $start; $y >= 2012; $y --) {
         if (isset($covered_agendas[$agenda->agenda_id]) or !$agenda->agenda_lcidc_ids) {
             continue;
         }
-        $meet_obj = LYLib::findHearingMeet("第{$agenda->term}屆" . $agenda->subject, $agenda->meetingDate ?? []);
+        $meet_obj = $hearing_by_map($agenda->agenda_id)
+            ?: LYLib::findHearingMeet("第{$agenda->term}屆" . $agenda->subject, $agenda->meetingDate ?? []);
         if (!$meet_obj) {
             error_log("找不到公聽會 {$agenda->agenda_id} {$agenda->subject}");
             continue;
