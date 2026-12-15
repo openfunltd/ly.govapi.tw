@@ -34,7 +34,13 @@ foreach ($obj->hits->hits as $hit) {
         continue;
     }
     foreach ($source->docUrls as $docUrl) {
+        // mem_log=1：記下上一份檔案的 PHP 記憶體高峰（觀察大檔轉 HTML 的用量）
+        if (getenv('mem_log') and isset($mem_doc)) {
+            error_log(sprintf("記憶體高峰 %s %dMB", $mem_doc, memory_get_peak_usage(true) / 1048576));
+            memory_reset_peak_usage();
+        }
         $docfilename = basename($docUrl);
+        $mem_doc = $docfilename;
 
         // 源頭 doc 損壞，無法轉換，跳過整個檔案
         $broken_docs = [
@@ -64,8 +70,18 @@ foreach ($obj->hits->hits as $hit) {
         $agenda_html_path = __DIR__ . "/agenda-html/{$docfilename}.html";
         // unoserver 轉檔失敗（例如 330MB 的 doc 上傳逾時 408）只略過這個檔，下次 cron 再試，不要讓整批停下來
         try {
-            if (!file_exists($agenda_html_path) or filesize($agenda_html_path) == 0) {
+            // max_html_mb=N：doc 超過 N MB 就不轉 agenda-html（大檔轉 HTML 時整份連圖片 base64 讀進記憶體，464MB 的 doc 跑到一半主機當機）；tika 文字照轉
+            // skip_html=1：全部只轉 tika 文字（agenda-html 會寫 docx、圖片、縮圖，IO 量大，留到離峰另外跑）
+            if (getenv('skip_html') or (getenv('max_html_mb') and filesize($docfilepath) > intval(getenv('max_html_mb')) * 1048576)) {
+                if (!file_exists($agenda_html_path) and !getenv('skip_html')) {
+                    error_log("doc 太大，不轉 agenda-html: {$docfilename} " . round(filesize($docfilepath) / 1048576) . "MB");
+                }
+            } elseif (!file_exists($agenda_html_path) or filesize($agenda_html_path) == 0) {
                 LYLib::getAgendaHTML($docUrl);
+                // doc_sleep=N：每轉完一份 agenda-html 停 N 秒，讓磁碟 IO 喘口氣
+                if (getenv('doc_sleep')) {
+                    sleep(intval(getenv('doc_sleep')));
+                }
             } elseif (filesize($agenda_html_path) < 1000) {
                 $html_content = file_get_contents($agenda_html_path);
                 if (strpos($html_content, 'Failed to convert') !== false or
