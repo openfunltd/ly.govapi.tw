@@ -150,6 +150,11 @@ if (!getenv('meet_type') or getenv('meet_type') === '黨團協商') {
                 $lcidc_id = 'dangtuan-' . preg_replace('#\.pdf$#i', '', $pdf->pdf_file);
                 $record = (object)['meetingDate' => [$d->date], 'pdf_url' => $pdf->pdf_url, 'page_start' => null, 'page_end' => null];
                 if (preg_match('#LCIDC01_(\d+)_#', $pdf->pdf_file, $m)) $record->gazette_id = $m[1];
+                // 同一天幾場協商常附同一份紀錄 PDF（例：2026-11-11 的 2026110995、2026110996），發言掛到每一場
+                if (isset($targets[$lcidc_id])) {
+                    $targets[$lcidc_id]['meets'][$meet->meet_id] = $meet;
+                    continue;
+                }
                 $targets[$lcidc_id] = ['meets' => [$meet->meet_id => $meet], 'record' => $record, 'html_path' => $html_path, 'reflow' => true];
             }
         }
