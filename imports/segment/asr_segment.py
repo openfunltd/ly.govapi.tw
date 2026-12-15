@@ -107,6 +107,32 @@ def _committee_sessions(meet_id, m, docs):
     return SM.from_budget({"days": days})
 
 
+def _caucus_sessions(m, docs):
+    """黨團協商：公報版 segment_caucus.cut_sections（開場／點名／換題／宣讀結論）直接吃 AI 段落 [(序, 發言者, 內文)]；
+    一天一份紀錄。"""
+    import segment_caucus as SC
+    by_date = collections.defaultdict(list)
+    for lc in sorted(docs):
+        by_date[lc.split("_")[1]].append(lc)
+    topic = re.sub(r'\s+', ' ', ((m.get("會議資料") or [{}])[0].get("會議事由") or "")).strip()
+    sessions = []
+    for date, lcs in sorted(by_date.items()):
+        body, refs = [], []
+        for lc in lcs:
+            for i, (block,) in enumerate(docs[lc]):
+                who, _, text = block.partition("：")
+                body.append((len(body), who, text))
+                refs.append((lc, i))
+        secs = []
+        for sec in SC.cut_sections(body):
+            secs.append({"type": SC.SEC_TYPE.get(sec["kind"], sec["kind"]), "name": sec["name"], "tags": list(sec.get("tags", [])),
+                         "vote": None, "unit_kind": SM.unit_kind("黨團協商", "", sec["kind"], sec["name"]),
+                         "refs": refs[sec["start"]:sec["end"] + 1]})
+        sessions.append({"name": topic[:80], "kind": "紀錄", "tags": [], "note": "", "date": date, "meet_id": m.get("會議代碼"),
+                         "sections": secs})
+    return "黨團協商", sessions, {"notes": []}
+
+
 def build(meet_id, version):
     cfg = VERSIONS[version]
     m = T.load_meet(meet_id)
@@ -131,6 +157,8 @@ def build(meet_id, version):
     elif meet_type in ("委員會", "聯席會議", "臨時會委員會", "臨時會聯席會議"):
         segmenter, sessions, extra = _committee_sessions(meet_id, m, docs)
         segmenter = "委員會"
+    elif meet_type == "黨團協商":
+        segmenter, sessions, extra = _caucus_sessions(m, docs)
     elif meet_type == "公聽會":
         # 公聽會：同公報版 segment_hearing 的 C 模式（階段 → 被點名發言的人），假文件當公報文件
         import segment_hearing as SHg
