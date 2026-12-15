@@ -62,15 +62,20 @@ foreach ($obj->hits->hits as $hit) {
         }
 
         $agenda_html_path = __DIR__ . "/agenda-html/{$docfilename}.html";
-        if (!file_exists($agenda_html_path) or filesize($agenda_html_path) == 0) {
-            LYLib::getAgendaHTML($docUrl);
-        } elseif (filesize($agenda_html_path) < 1000) {
-            $html_content = file_get_contents($agenda_html_path);
-            if (strpos($html_content, 'Failed to convert') !== false or
-                strpos($html_content, 'upstream connect error') !== false) {
-                unlink($agenda_html_path);
+        // unoserver 轉檔失敗（例如 330MB 的 doc 上傳逾時 408）只略過這個檔，下次 cron 再試，不要讓整批停下來
+        try {
+            if (!file_exists($agenda_html_path) or filesize($agenda_html_path) == 0) {
                 LYLib::getAgendaHTML($docUrl);
+            } elseif (filesize($agenda_html_path) < 1000) {
+                $html_content = file_get_contents($agenda_html_path);
+                if (strpos($html_content, 'Failed to convert') !== false or
+                    strpos($html_content, 'upstream connect error') !== false) {
+                    unlink($agenda_html_path);
+                    LYLib::getAgendaHTML($docUrl);
+                }
             }
+        } catch (Exception $e) {
+            error_log("agenda-html 轉檔失敗，略過: {$docfilename}: " . mb_substr($e->getMessage(), 0, 200));
         }
         if (!file_exists(__DIR__ . "/agenda-tikahtml/{$docfilename}.html") or filesize(__DIR__ . "/agenda-tikahtml/{$docfilename}.html") < 1000){
             error_log("tika " . $docfilename);
