@@ -1288,14 +1288,9 @@ class LYLib
             throw new Exception("no agenda-doc directory");
         }
         $agenda_docfile = __DIR__ . "/imports/gazette/agenda-doc/{$basename}";
+        // doc 由呼叫端先下載好（crawl-doc.php 下載到 docfile/，和 agenda-doc/ 是同一個資料夾）
         if (!file_exists($agenda_docfile)) {
-            error_log("download $url");
-            system(sprintf("curl -4 -o %s %s", escapeshellarg(__DIR__ . "/tmp.doc"), escapeshellarg($url)), $ret);
-            if ($ret) {
-                throw new Exception("curl error: {$url}");
-            }
-            copy(__DIR__ . "/tmp.doc", $agenda_docfile);
-            unlink(__DIR__ . "/tmp.doc");
+            throw new Exception("找不到 doc，請先下載: {$agenda_docfile}");
         }
         $agenda_docxfile = __DIR__ . "/imports/gazette/agenda-docx/{$basename}";
         $agenda_htmlfile = __DIR__ . "/imports/gazette/agenda-html/{$basename}.html";
