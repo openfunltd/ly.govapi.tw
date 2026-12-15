@@ -708,6 +708,82 @@ class LYLib
         return null;
     }
 
+    /**
+     * 公報上名稱規則對不到的會議（調閱專案小組、召集委員會議、國發基金調查委員會、預備會議、聽證會…），
+     * 用公報目錄的開會日期找同一天的「其他會議-{meetingNo}」，再比名稱：公報名稱的雙字組有多少出現在會議名稱裡
+     */
+    public static function findOtherMeet($name, $dates)
+    {
+        $dates = array_values(array_filter((array)$dates));
+        $normalize = function($t) {
+            $t = preg_replace('#\s+#u', '', (string)$t);
+            $t = str_replace(['（', '）'], ['(', ')'], $t);
+            $t = preg_replace('#^(立法院)+#u', '', $t);
+            // 屆別、會期每場都一樣，留著會讓「第11屆第1會期黨團協商」跟同會期的召集委員會議看起來很像
+            $t = preg_replace('#^(第\d+屆)?(第?\d+(會)?期)?(第\d+次臨時會)?#u', '', $t);
+            $t = preg_replace('#(會議)?紀錄$#u', '', $t);
+            return $t;
+        };
+        if (strpos($name, '黨團協商') !== false) {
+            return null;
+        }
+        $bigrams = function($t) {
+            $chars = preg_split('//u', $t, -1, PREG_SPLIT_NO_EMPTY);
+            $ret = [];
+            for ($i = 0; $i + 1 < count($chars); $i ++) {
+                $ret[$chars[$i] . $chars[$i + 1]] = true;
+            }
+            return $ret;
+        };
+        $a = $bigrams($normalize($name));
+        if (!$a) {
+            return null;
+        }
+        // 公報目錄沒有開會日期的（例：國發基金調查委員會第3～6次），不限日期，但名稱要幾乎一樣
+        $filter = [['term' => ['meet_type.keyword' => '其他會議']]];
+        if ($dates) {
+            $filter[] = ['terms' => ['dates' => $dates]];
+        } elseif (preg_match('#第(\d+)屆#u', $name, $m)) {
+            $filter[] = ['term' => ['term' => intval($m[1])]];
+        }
+        $ret = Elastic::dbQuery('/{prefix}meet/_search', 'POST', json_encode([
+            'size' => 1000,
+            'query' => ['bool' => ['filter' => $filter]],
+            '_source' => ['meet_id', 'committees', 'dates', 'title', 'term', 'sessionPeriod', 'meet_data.meetingName'],
+        ]));
+        $best = null;
+        $best_score = 0;
+        foreach ($ret->hits->hits as $hit) {
+            $meet = $hit->_source;
+            $texts = [$meet->title ?? ''];
+            foreach ($meet->meet_data ?? [] as $md) {
+                $texts[] = $md->meetingName ?? '';
+            }
+            $score = 0;
+            foreach ($texts as $t) {
+                $b = $bigrams($normalize($t));
+                $score = max($score, count(array_intersect_key($a, $b)) / count($a));
+            }
+            if ($score > $best_score) {
+                $best_score = $score;
+                $best = $meet;
+            }
+        }
+        if (!$best or $best_score < ($dates ? 0.6 : 0.9)) {
+            return null;
+        }
+        $obj = new StdClass;
+        $obj->id = $best->meet_id;
+        $obj->type = '其他會議';
+        $obj->term = intval($best->term ?? 0) ?: null;
+        $obj->sessionPeriod = isset($best->sessionPeriod) ? intval($best->sessionPeriod) : null;
+        $obj->title = $best->title;
+        $obj->committees = (array)($best->committees ?? []);
+        $obj->tmpMeeting = null;
+        $obj->score = round($best_score, 2);
+        return $obj;
+    }
+
     public static function buildLegislator($source)
     {
         $source->picUrl = str_replace('http://', 'https://', $source->picUrl);

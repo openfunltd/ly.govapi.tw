@@ -96,11 +96,11 @@ for ($y = $start; $y >= 2012; $y --) {
             try {
                 $meet_obj = LYLib::meetNameToId($speech->meet_name);
             } catch (Exception $e) {
-                error_log("找不到 {$speech->meet_name}");
-                continue;
+                $meet_obj = null;
             }
             if (!$speech->content) {
-                if (!$speech->meet_name) {
+                if (!$speech->meet_name or !$meet_obj) {
+                    // 名稱對不到的以前就在這之前略過了，不要因為改成往下找其他會議而變成例外
                     continue;
                 }
                 var_dump($speech);
@@ -121,6 +121,16 @@ for ($y = $start; $y >= 2012; $y --) {
                 }
                 if (!$meet_obj) {
                     $meet_obj = LYLib::findHearingMeet($speech->meet_name, $dates);
+                }
+            }
+            if (!$meet_obj and $speech->content and strpos($speech->meet_name, '公聽會') === false) {
+                // 名稱規則對不到的（調閱專案小組、召集委員會議、國發基金調查委員會…）建成 其他會議-{meetingNo}，用公報目錄的日期找同一天的
+                if (preg_match('#[\(（]頁次：?(.*?)[─－-]([^）]*)#us', $speech->content, $pm)) {
+                    try {
+                        $key = basename($txtfile, '.txt') . '_' . $transnumber($pm[1]) . '_' . $transnumber($pm[2]);
+                        $meet_obj = LYLib::findOtherMeet($speech->meet_name, $agendas[$key]->meetingDate ?? []);
+                    } catch (Exception $e) {
+                    }
                 }
             }
             if (!$meet_obj) {
