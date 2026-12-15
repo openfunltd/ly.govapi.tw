@@ -67,25 +67,45 @@ $section_type = [
     '同意權之行使事項' => 9, '補刊' => 18, '附錄' => 19, '預備會議紀錄' => 24, '全院委員談話會紀錄' => 25,
 ];
 
-// 沒有影片連結的公聽會：從公報全文（gazette-txt）同一場紀錄開頭「時　　間　中華民國104年4月9日…」取日期，用「第○場」對同一場
+// 沒有影片連結的公聽會：從公報全文（gazette-txt）同一場紀錄的標題（「…公聽會會議紀錄」，可能折成兩行）下面「時　　間　中華民國105年5月16日…」取日期。
+// 同一場用標題「」裡的事由對；修憲委員會這種沒有事由的用「第○場」對
 $hearing_dates = function ($gazette_id, $title) use ($GZ) {
     $txt_file = "{$GZ}/gazette-txt/{$gazette_id}.txt";
-    if (!file_exists($txt_file) or !preg_match('#公聽會[（(]?第(\d+)場#u', $title, $m)) {
+    if (!file_exists($txt_file) or strpos($title, '公聽會') === false) {
         return [];
     }
-    $no = $m[1];
-    $lines = explode("\n", str_replace("\x0c", '', file_get_contents($txt_file)));
+    $title = preg_replace('#\s+#u', '', $title);
+    $keys = [];
+    $no = preg_match('#公聽會[（(]?第(\d+)場#u', $title, $m) ? $m[1] : null;
+    if (!$no and preg_match('#「(.+)」[^「」]*公聽會#u', $title, $m)) {
+        preg_match_all('#「([^」]+)」#u', $m[0], $m);
+        $keys = $m[1];
+    }
+    if (!$keys and !$no) {
+        return [];
+    }
+    $lines = array_map(function ($l) {
+        return preg_replace('#\s+#u', '', $l);
+    }, explode("\n", str_replace("\x0c", '', file_get_contents($txt_file))));
     foreach ($lines as $i => $line) {
-        $line = preg_replace('#\s+#u', '', $line);
-        if (!preg_match('#^立法院第\d+屆.*公聽會[（(]?第(\d+)場[）)]?會議紀錄$#u', $line, $m) or $m[1] != $no) {
+        $head = ($i > 0 ? $lines[$i - 1] : '') . $line;
+        if (!preg_match('#公聽會.*紀錄$#u', $head)) {
+            continue;
+        }
+        if ($keys) {
+            foreach ($keys as $k) {
+                if (strpos($head, "「{$k}」") === false) {
+                    continue 2;
+                }
+            }
+        } elseif (!preg_match('#公聽會[（(]?第(\d+)場[）)]?(會議)?紀錄$#u', $head, $mm) or $mm[1] != $no) {
             continue;
         }
         for ($j = $i + 1; $j < min($i + 6, count($lines)); $j ++) {
-            $l = preg_replace('#\s+#u', '', $lines[$j]);
-            if (strpos($l, '時間') !== 0) {
+            if (strpos($lines[$j], '時間') !== 0) {
                 continue;
             }
-            preg_match_all('#(\d+)年(\d+)月(\d+)日#u', $l, $mm, PREG_SET_ORDER);
+            preg_match_all('#(\d+)年(\d+)月(\d+)日#u', $lines[$j], $mm, PREG_SET_ORDER);
             return array_map(function ($d) {
                 return sprintf('%04d-%02d-%02d', 1911 + $d[1], $d[2], $d[3]);
             }, $mm);
@@ -94,14 +114,16 @@ $hearing_dates = function ($gazette_id, $title) use ($GZ) {
     return [];
 };
 
-// 同一期分好幾冊時，續冊（例：教育及文化委員會第18次會議…（第三冊））網頁沒有影片連結，日期用同一期其他冊同一場會議的
+// 同一期分好幾冊時，續冊（例：教育及文化委員會第18次會議…（第三冊））網頁沒有影片連結，日期用同一期「其他冊」同一場會議的；
+// 標題要有「第○次…會議」才比（只寫「教育及文化委員會會議」的是不同場）
 $sibling_dates = function ($com_year, $com_volume, $agenda_id, $title) use (&$existing) {
-    if (!preg_match('#^(.*?(會議|公聽會))#u', $title, $m)) {
+    if (!preg_match('#^(.*?第\d+次(全體委員|聯席)?會議)#u', preg_replace('#\s+#u', '', $title), $m)) {
         return [];
     }
     $key = $m[1];
+    $gazette_id = substr($agenda_id, 0, strpos($agenda_id, '_'));
     foreach ($existing as $a) {
-        if ($a->agenda_id !== $agenda_id and $a->comYear == $com_year and $a->comVolume == $com_volume
+        if ($a->gazette_id !== $gazette_id and $a->comYear == $com_year and $a->comVolume == $com_volume
             and !empty($a->meetingDate) and strpos(preg_replace('#\s+#u', '', $a->subject), $key) === 0) {
             return (array)$a->meetingDate;
         }
