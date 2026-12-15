@@ -117,7 +117,8 @@ foreach (glob("{$ppg_dir}/*.json") as $f) {
         if (!file_exists($pdf_path) || filesize($pdf_path) < 1000) {
             $tmp = tempnam(sys_get_temp_dir(), 'dangtuan_');
             system(sprintf(
-                'curl -sL --user-agent %s -o %s %s',
+                // 連線卡住時 curl 會一直等（2026-12-15 一份卡了 1.5 小時）：2 分鐘內平均每秒不到 1KB 就放棄，下次 cron 再抓
+                'curl -sL --speed-limit 1024 --speed-time 120 --user-agent %s -o %s %s',
                 escapeshellarg('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'),
                 escapeshellarg($tmp),
                 escapeshellarg($src['pdf_url'])
