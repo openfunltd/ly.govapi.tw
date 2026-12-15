@@ -133,6 +133,36 @@ class PostThirdReading
         return $str;
     }
 
+    /**
+     * 覆議表決結果：議案流程沒寫時，從表決那次院會的議事錄找決議。
+     * 議事錄寫法：「立法院職權行使法修正部分條文覆議案，贊成維持本院原決議者62人，超過…二分之一之人數，本院原決議予以維持。」
+     * 或「公職人員選舉罷免法修正第七十六條…條文，贊成維持本院原決議者60人，…」；一次處理好幾案時，用法律名稱挑出這一案
+     */
+    public static function resultFromProceeding($meet_id, $law_title)
+    {
+        static $texts = [];
+        if (!array_key_exists($meet_id, $texts)) {
+            $texts[$meet_id] = null;
+            $meet_file = __DIR__ . '/imports/meet/meet-data/' . $meet_id . '.json';
+            $meet = file_exists($meet_file) ? json_decode(file_get_contents($meet_file)) : null;
+            $lcidc_id = $meet->議事錄->agenda_lcidc_id ?? null;
+            $html_file = $lcidc_id ? __DIR__ . "/imports/gazette/agenda-html/LCIDC01_{$lcidc_id}.doc.html" : null;
+            if ($html_file and file_exists($html_file)) {
+                $texts[$meet_id] = preg_replace('#\s+#u', '', strip_tags(file_get_contents($html_file)));
+            }
+        }
+        if (!$texts[$meet_id]) {
+            return null;
+        }
+        preg_match_all('#([^。：]{0,120})，贊成維持本院原決議者\d+人，[^。]*?(本院原決議予以維持|原決議失效)#u', $texts[$meet_id], $matches, PREG_SET_ORDER);
+        foreach ($matches as $m) {
+            if (strpos($m[1], $law_title) !== false) {
+                return $m[2] == '原決議失效' ? '原決議失效' : '維持原決議';
+            }
+        }
+        return null;
+    }
+
     protected static function inWindow($date, $base, $days)
     {
         return $date <= $base and $date >= date('Y-m-d', strtotime("{$base} -{$days} days"));
@@ -370,8 +400,13 @@ class PostThirdReading
                     $h['表決日期'] = $flow['表決日期'] = $vote['日期'];
                     $h['會議代碼'] = $flow['會議代碼'] = $vote['會議代碼'];
                 }
-                if ($result) {
-                    $h['覆議結果'] = $flow['覆議結果'] = $result;
+                $law_result = $result;
+                if (!$law_result and $vote) {
+                    $law_result = self::resultFromProceeding($vote['會議代碼'], $law_titles[$law_id]);
+                    @$stat['覆議'][$law_result ? '結果取自議事錄' : '沒有覆議結果']++;
+                }
+                if ($law_result) {
+                    $h['覆議結果'] = $flow['覆議結果'] = $law_result;
                 }
                 foreach ($orig['關聯議案'] as $billNo) {
                     $by_bill[$billNo][] = $flow;
