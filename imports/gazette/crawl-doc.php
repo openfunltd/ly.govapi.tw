@@ -11,6 +11,10 @@ $cmd = [
         'agendaNo' => 'desc',
     ],
 ];
+// source=ppg公報網頁：只處理這個來源的議程（平常只看最新 10000 筆，補進來的舊議程輪不到）
+if (getenv('source')) {
+    $cmd['query'] = ['match_phrase' => ['source' => getenv('source')]];
+}
 $obj = Elastic::dbQuery("/{prefix}gazette_agenda/_search", 'GET', json_encode($cmd));
 foreach ($obj->hits->hits as $hit) {
     if (getenv('year') and $hit->_source->comYear + 1911 < getenv('year')) {
