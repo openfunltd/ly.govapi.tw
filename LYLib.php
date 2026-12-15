@@ -359,7 +359,8 @@ class LYLib
         // 立法院第8屆第5會期交通委員會第4次全體委員會議 -> committee-8-5-23-4
         // 立法院第8屆第1會期財政、經濟委員會第1次聯席會議 -> committees-8-1-19,20-1
         // 第8屆第4會期第2次全院委員會議
-        if (preg_match('/^第(\d+)屆第(\d+)會期第(\d+)次(全院委員會?)?會議$/u', $name, $matches)) {
+        // 第11屆第5會期第2次全院委員會（PPG 開會日曆沒有結尾的「會議」）
+        if (preg_match('/^第(\d+)屆第(\d+)會期第(\d+)次(?:(全院委員會?)(?:會議)?|會議)$/u', $name, $matches)) {
             $ret->title = $matches[0];
             if (count($matches) > 4 and $matches[4]) {
                 $ret->id = '全院委員會-' . $matches[1] . '-' . $matches[2] . '-' . $matches[3];
