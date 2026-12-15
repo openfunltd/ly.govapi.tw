@@ -3,6 +3,14 @@
 include(__DIR__ . '/../../init.inc.php');
 include(__DIR__ . '/../../imports/Importer.php');
 
+// nolog=1：批次回補（例如會議編號規則修正後一次多出上千場）不寫匯入紀錄，不會貼到 Slack
+$add_import_log = function ($data) {
+    if (getenv('nolog')) {
+        return;
+    }
+    Importer::addImportLog($data);
+};
+
 $fp = fopen(__DIR__ . '/../../cache/42-meet.jsonl', 'r');
 $meet_map = new StdClass;
 while ($line = fgets($fp)) {
@@ -187,7 +195,7 @@ foreach ($meet_map as $meet_id => $meet_data) {
     $meet_data = LYLib::buildMeetCategories($meet_data, $third);
     if (!file_exists($meet_data_file)) {
         error_log("meet new: {$meet_id}");
-        Importer::addImportLog([
+        $add_import_log([
             'event' => 'meet-new',
             'group' => 'meet',
             'message' => sprintf("新增會議 %s", $meet_data->title),
@@ -238,7 +246,7 @@ foreach ($meet_map as $meet_id => $meet_data) {
             continue;
         }
         error_log("meet change: {$meet_id} " . json_encode($changes, JSON_UNESCAPED_UNICODE));
-        Importer::addImportLog([
+        $add_import_log([
             'event' => 'meet-change',
             'group' => 'meet',
             'message' => sprintf("會議變更 %s", $meet_data->title),
