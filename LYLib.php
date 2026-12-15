@@ -305,18 +305,43 @@ class LYLib
         return null;
     }
 
+    protected static $_meet_id_map = null;
+
+    /**
+     * imports/meet/meet-id-map.json：名稱規則對不到的列用 meetingNo 人工指定（rename 改名、skip 不建會議）
+     */
+    public static function getMeetIdMap()
+    {
+        if (is_null(self::$_meet_id_map)) {
+            self::$_meet_id_map = json_decode(file_get_contents(__DIR__ . '/imports/meet/meet-id-map.json'));
+        }
+        return self::$_meet_id_map;
+    }
+
     public static function meetToId($type, $meet)
     {
-        if (strpos($meet->meetingName , '黨團協商')) {
+        if ($type == 'meet_data') {
+            $no = strval($meet->meetingNo ?? '');
+            $map = self::getMeetIdMap();
+            if ($no !== '' and property_exists($map->skip, $no)) {
+                return null;
+            }
+            if ($no !== '' and property_exists($map->rename, $no)) {
+                $meet = clone $meet;
+                $meet->meetingName = $map->rename->{$no}->name;
+            }
+        }
+        // strpos 要比 !== false：「考察臺中地區…」這種開頭就是關鍵字的回傳 0，以前被當成沒有而丟掉；會議名稱有「考察」的也算
+        if (strpos($meet->meetingName , '黨團協商') !== false) {
             return LYLib::consultToId($type, $meet, '黨團協商');
-        } elseif (strpos($meet->meetingName, '公聽會')) {
+        } elseif (strpos($meet->meetingName, '公聽會') !== false) {
             return LYLib::consultToId($type, $meet, '公聽會');
-        } elseif (strpos($meet->meetingName, '次全體')) {
+        } elseif (strpos($meet->meetingName, '次全體') !== false) {
             // do nothing
             // Ex: 第11屆第2會期財政委員會第5次全體委員會議 的 meetingContent 包含「公聽會」
-        } elseif (strpos($meet->meetingContent, '公聽會')) {
+        } elseif (strpos((string)$meet->meetingContent, '公聽會') !== false) {
             return LYLib::consultToId($type, $meet, '公聽會');
-        } elseif (strpos($meet->meetingContent, '考察')) {
+        } elseif (strpos((string)$meet->meetingContent, '考察') !== false or strpos($meet->meetingName, '考察') !== false) {
             return LYLib::consultToId($type, $meet, '考察');
         }
 
@@ -325,8 +350,23 @@ class LYLib
             try {
                 $meet_obj = LYLib::meetNameToId($meet->meetingName);
             } catch (Exception $e) {
-                error_log("{$meet->meetingName} 有問題");
-                return null;
+                $meet_obj = null;
+            }
+            if (!$meet_obj and strval($meet->meetingNo ?? '') !== '') {
+                // 規則對不到、meet-id-map.json 也沒指定的（調閱專案小組、召集委員會議、預備會議、聽證會…）
+                $meet_obj = new StdClass;
+                $meet_obj->id = '其他會議-' . $meet->meetingNo;
+                $meet_obj->type = '其他會議';
+                $meet_obj->title = trim(preg_replace('#\s+#u', '', $meet->meetingName));
+                $meet_obj->term = intval($meet->term ?? 0) ?: null;
+                $meet_obj->sessionPeriod = intval($meet->sessionPeriod ?? 0) ?: null;
+                $meet_obj->sessionTimes = null;
+                $meet_obj->tmpMeeting = null;
+                try {
+                    $meet_obj->committees = [self::getCommitteeId(preg_replace('#委員會$#u', '', trim($meet->meetingUnit ?? '')))];
+                } catch (Exception $e) {
+                    $meet_obj->committees = null;
+                }
             }
         }
         return $meet_obj;
