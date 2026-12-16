@@ -7,7 +7,8 @@
  *   - page_start / page_end：印刷頁碼（PDF 下方印的頁碼，顯示給使用者看）
  *   - pdf_file / pdf_page：所在章節 PDF 的檔名與 PDF 內頁次（從 1 起算，給 #page= 用）
  *     章節 PDF 網址：https://ppg.ly.gov.tw/ppg/PublicationBulletinDetail/download/communique1/final/pdf/{卷}/{期}/{檔名}
- *     （卷、期就在檔名 LCIDC01_{卷3碼}{期2碼}{冊2碼}_{序號}.pdf 裡）
+ *     （卷、期就在檔名 LCIDC01_{卷3碼}{期2～3碼}{冊2碼}_{序號}.pdf 裡）
+ *     沒有章節清單的冊（較舊的公報，立法院網站只有整冊 PDF）：pdf_file 是整冊 PDF LCIDC01_{公報編號}.pdf，pdf_page 是整冊 PDF 的頁次
  *
  * 比對時拿掉所有空白與每頁頁首「立法院公報 第 N 卷…」；先用前 80 字、再逐步縮短，只往後找（預算案常有重複句子，
  * 往回找會對到前面同樣的句子）。對不到的（「對。」「好。」這種短回答、發言者寫法跟公報不同）沿用前一則的頁次。
@@ -117,6 +118,17 @@ class GazettePageLocator
         return $hit ? [$hit['file'], $printed - $hit['start'] + 1] : [null, null];
     }
 
+    /** 沒有章節清單時：印刷頁碼 → 整冊 PDF 檔名與 PDF 頁次（整冊文字就是整冊 PDF 轉的，頁次一致） */
+    public static function wholePage(array $pages, $gazette_id, $printed)
+    {
+        foreach ($pages as $p) {
+            if ($p[1] == $printed) {
+                return ["LCIDC01_{$gazette_id}.pdf", $p[2]];
+            }
+        }
+        return [null, null];
+    }
+
     /**
      * 幫一份公報文件（GazetteSpeechParser::build 的輸出）的每則填上 page_start/page_end/pdf_file/pdf_page。
      * $page_hint：這份文件在公報的起始印刷頁（從那頁開始找，避免對到同一冊前面的重複句子）
@@ -193,7 +205,7 @@ class GazettePageLocator
             }
             $d['page_start'] = $ps;
             $d['page_end'] = max($ps, $pe ?? $ps);
-            [$d['pdf_file'], $d['pdf_page']] = self::subPage($vol['subs'], $ps);
+            [$d['pdf_file'], $d['pdf_page']] = $vol['subs'] ? self::subPage($vol['subs'], $ps) : self::wholePage($vol['pages'], $gazette_id, $ps);
         }
         unset($d);
         return $stat;
