@@ -47,12 +47,14 @@ _PARSED_URL = re.compile(r'/gazette_agenda_doc/(\d+_\d+|dangtuan-[\w.\-]+)/parse
 
 
 PARSER_FILE = os.path.join(HERE, "..", "..", "GazetteTranscriptParser.php")
+PARSER_FILES = [PARSER_FILE, os.path.join(HERE, "..", "..", "GazetteSpeechParser.php")]
 
 
 def local_parsed(lcidc):
     key = stages.parsed_path(lcidc)
     # parser 改過（檔案比快取新）就重算，不然 block_lines 跟重匯後 speech 的 block_line 對不上
-    if os.path.exists(key) and os.path.getmtime(key) >= os.path.getmtime(PARSER_FILE):
+    # 協商紀錄 PDF 的重排（reflowPdfHtml）在 GazetteSpeechParser.php，改了也要重算
+    if os.path.exists(key) and os.path.getmtime(key) >= max(os.path.getmtime(f) for f in PARSER_FILES):
         try:
             return json.load(open(key, encoding="utf-8"))
         except ValueError:
