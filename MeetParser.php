@@ -88,7 +88,8 @@ class MeetParser
                     if (strpos($href, 'http') === 0) {
                     } elseif (preg_match("#^javascript:if\(confirm\('批次下載需等待較長時間,是否繼續下載\?'\)\)location='([^']+)'#u", $href, $matches)) {
                         $href = "https://ppg.ly.gov.tw" . $matches[1];
-                    } elseif (strpos($a_dom->getAttribute('v-on:click'), 'handleClick') === 0) {
+                    } elseif (strpos($a_dom->getAttribute('v-on:click'), 'handleClick') === 0 or strpos($a_dom->getAttribute('v-on:click.prevent'), 'handleClick') === 0) {
+                        // 議事錄連結（2026-05 起 ppg 改成 v-on:click.prevent）
                         $proceedings_target = $dir . "/ppg_meet_page/{$meetingNo}-proceedings.json";
                         if (!file_exists($proceedings_target) or filesize($proceedings_target) < 100) {
                             $proceed_url = "https://ppg.ly.gov.tw/ppg/api/v1/getProceedingsList?meetingNo=" . urlencode($meetingNo);
