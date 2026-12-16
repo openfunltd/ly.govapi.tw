@@ -623,7 +623,10 @@ class GazetteSpeechParser
         @$doc->loadHTML('<?xml encoding="UTF-8">' . $html);
         $lines = [];
         foreach ($doc->getElementsByTagName('p') as $p) {
-            $line = trim(preg_replace('#[\x{0}\x{a0}\x{3000}]+#u', ' ', $p->textContent));
+          // 一個 <p> 偶爾包了好幾個實體行（中間是換行；dangtuan-2020092514_1），要拆開，
+          // 不然常見行寬被算成兩行寬，每一行都像段落結尾，「某某：」也落在段落中間認不到
+          foreach (preg_split('#\R#u', $p->textContent) as $raw) {
+            $line = trim(preg_replace('#[\x{0}\x{a0}\x{3000}]+#u', ' ', $raw));
             // 羅馬拼音字之間的空白保留，其餘（中文、數字、標點之間）去掉
             $line = trim(preg_replace('#(?<![A-Za-z])[ \t]+|[ \t]+(?![A-Za-z])#u', '', $line));
             if ($line === '') continue;
@@ -631,6 +634,7 @@ class GazetteSpeechParser
             if (preg_match('#^(協|委|院)?\d{1,4}$#u', $line)) continue;
             if (preg_match('#^(立法院公報.*)?黨團協商紀錄$#u', $line)) continue;
             $lines[] = $line;
+          }
         }
         if (!$lines) return '<html><body></body></html>';
         // 常見行寬：取各行長度的眾數附近（最長的幾行），短於它 2 個字以上的行視為段落結尾
