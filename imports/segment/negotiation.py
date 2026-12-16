@@ -136,8 +136,28 @@ def blocks(lcidc):
     return ((fetch(f"{API}/gazette_agenda_doc/{lcidc}/parsed") or {}).get("blocks")) or []
 
 
+# 段落裡換行後接標頭或發言人標記就拆開：有些 dangtuan PDF 轉出來把「黨團協商紀錄」和紀錄標題、
+# 「主席…」「協商主題…」「主席︰…」併在同一段（dangtuan-2021090701_1、2021100811_1），整份被當成「不是協商紀錄」，
+# 發言人也認不到。1,030 份協商文件只有 14 份有這種段落。
+_R_SPLIT = []
+
+
+def split_merged(p):
+    if not _R_SPLIT:          # HEADER 定義在後面，第一次用到才組
+        _R_SPLIT.append(re.compile(r'^(?:' + HEADER.pattern[1:] + r'|[^：:，、。？！「」（）()\s]{2,16}?[：:])'))
+    lines = p.split("\n")
+    out = [lines[0]]
+    for line in lines[1:]:
+        if _R_SPLIT[0].match(line.strip()):
+            out.append(line)
+        else:
+            out[-1] += "\n" + line
+    return out
+
+
 def paras(lcidc):
-    return [p for b in blocks(lcidc) for p in (b or [])]
+    # 「︰」（U+FE30）當冒號用：62 份 dangtuan PDF 的發言人標記是「邱委員臣遠︰」，發言人模組只認「：:」，整份認不到發言人
+    return [q for b in blocks(lcidc) for p in (b or []) for q in split_merged(p.replace("︰", "："))]
 
 
 # ---------------------------------------------------------------- 發言人（段落層）
