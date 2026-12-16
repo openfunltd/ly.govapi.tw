@@ -3,7 +3,8 @@
 ivod-wav.php 在環境變數 IVOD_VIDEO_DIR（不公開的固定目錄，例 imports/ivod/video-cache；不要放 lydata/，那裡會直接公開；
 也不要放 /tmp，開機和過期會被清掉）有設時，轉完 wav 會把 Full 影片另存成 {IVOD_VIDEO_DIR}/{id}.mp4；
 這支程式接手：
-  - 一次只跑一支（ffmpeg -threads 2、nice），由新到舊（每天的新影片優先於長期回補）
+  - 同時跑 --workers 支（預設 2，infra 2026-12-16 同意；每支 ffmpeg -threads 2、nice），由新到舊（每天的新影片優先於長期回補）；
+    白天 load 常超過 15 或因此常開降速旗標，就退回 --workers 1
   - 結果寫到 IVOD_FRAMES_DIR（預設 imports/ivod/frames）/{id}/（result.json＋頭像、投影片、表決等小圖），成功就刪 mp4；
     中斷或失敗留下的半套結果會清掉，ivod-wav 寫到一半的 .tmp.mp4 超過 2 小時沒動也清掉
   - 會議名稱有「公聽會」的（ivod-data/{id}.json）單人鏡頭的臉也收（外部專家不會出現在質詢的左右分割畫面）
@@ -20,7 +21,7 @@ ivod-wav.php 在環境變數 IVOD_VIDEO_DIR（不公開的固定目錄，例 imp
 用法：IVOD_VIDEO_DIR=... python run-frames.py [--max-minutes 50] [--dry]
 python 要用裝了 opencv、numpy（可選 mediapipe）的環境，ivod_frames.py 用同一個 python 跑。
 """
-import argparse, glob, json, os, shutil, signal, subprocess, sys, time
+import argparse, glob, json, os, shutil, signal, subprocess, sys, tempfile, time
 
 sys.path.insert(0, '/srv/config/slowdown-lib')
 try:
@@ -61,6 +62,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--max-minutes', type=float, default=50)
     ap.add_argument('--dry', action='store_true')
+    ap.add_argument('--workers', type=int, default=2, help='同時分析幾支（infra 2026-12-16 同意 2 支）')
     a = ap.parse_args()
     vdir = os.environ.get('IVOD_VIDEO_DIR')
     if not vdir or not os.path.isdir(vdir):
@@ -86,63 +88,105 @@ def main():
     videos = sorted((p for p in glob.glob(os.path.join(vdir, '*.mp4')) if not p.endswith('.tmp.mp4')),
                     key=lambda p: int(os.path.basename(p)[:-4]) if os.path.basename(p)[:-4].isdigit() else 0, reverse=True)
     start = time.time()
+    todo = []
     for path in videos:
         vid = os.path.basename(path)[:-4]
-        fail_file = os.path.join(out_root, f'{vid}.fail')
         if os.path.exists(os.path.join(out_root, vid, 'result.json')):
             print(f'{vid}: 已經分析過，刪影片')
             if not a.dry:
                 os.remove(path)
             continue
-        secs = duration(path)
-        # 估計：每小時影片約 4 分鐘；這一輪剩的時間不夠就留給下一輪（第一支一定跑）
-        need = secs / 3600 * 4 * 60 + 60
-        used = time.time() - start
-        if used > 0 and used + need > a.max_minutes * 60:
-            print(f'這一輪時間不夠，{vid} 留到下一輪')
-            break
-        if slowdown and slowdown.active() and not a.dry:
-            print(f'[slowdown] {time.strftime("%F %T")} 全站降速中，{vid} 等解除', file=sys.stderr, flush=True)
-            while slowdown.active() and time.time() - start + need < a.max_minutes * 60:
-                time.sleep(5)
-            if slowdown.active():
-                print(f'[slowdown] 這一輪時間用完還在降速，{vid} 留到下一輪', file=sys.stderr)
+        todo.append(path)
+    running = {}            # vid → 執行中的分析
+    stop = False            # 這一輪不再開新的（時間不夠或降速到時間用完）
+    waiting_slow = False
+    while True:
+        # 收掉做完或逾時的
+        for vid, r in list(running.items()):
+            if r['pr'].poll() is None and time.time() < r['deadline']:
+                continue
+            del running[vid]
+            finish(r, out_root)
+        # 補滿到 --workers 支：每支開始前檢查時間和全站降速
+        while not stop and todo and len(running) < a.workers:
+            path = todo[0]
+            vid = os.path.basename(path)[:-4]
+            secs = duration(path)
+            # 估計：每小時影片約 4 分鐘；這一輪剩的時間不夠就留給下一輪（這一輪的第一支一定跑）
+            need = secs / 3600 * 4 * 60 + 60
+            if time.time() - start + need > a.max_minutes * 60 and LAUNCHED:
+                print(f'這一輪時間不夠，{vid} 留到下一輪')
+                stop = True
                 break
-            print(f'[slowdown] {time.strftime("%F %T")} 降速解除，繼續', file=sys.stderr, flush=True)
-        hearing = '公聽會' in meeting_name(vid)
-        print(f'{vid}: {secs / 60:.0f} 分鐘' + ('（公聽會，單人鏡頭也抓臉）' if hearing else ''), flush=True)
-        if a.dry:
-            continue
-        partial = os.path.join(out_root, vid)
-        if os.path.isdir(partial):          # 上一輪中斷留下的半套結果
-            shutil.rmtree(partial)
-        cmd = ['nice', sys.executable, os.path.join(HERE, 'ivod_frames.py'), path, out_root, vid] + (['hearing'] if hearing else [])
-        # 自己一個 process group：逾時時連同 ffmpeg 一起砍
-        pr = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
-        try:
-            out, err = pr.communicate(timeout=min(45 * 60, secs / 2 + 600))
-            ok = pr.returncode == 0
-            msg = (out.strip().splitlines() or [''])[0] if ok else err.strip()[-500:]
-        except subprocess.TimeoutExpired:
-            os.killpg(pr.pid, signal.SIGKILL)
-            pr.communicate()
-            ok, msg = False, '逾時'
-        if ok and os.path.exists(os.path.join(out_root, vid, 'result.json')):
-            print(f'  {msg}')
-            publish(vid)
-            os.remove(path)
-            if os.path.exists(fail_file):
-                os.remove(fail_file)
-            continue
-        if os.path.isdir(partial):
-            shutil.rmtree(partial)
-        n = int(open(fail_file).read() or 0) + 1 if os.path.exists(fail_file) else 1
-        open(fail_file, 'w').write(str(n))
-        print(f'  失敗第 {n} 次：{msg}', file=sys.stderr)
-        if n >= MAX_FAIL:
-            print(f'  {vid} 失敗 {n} 次，放棄並刪影片', file=sys.stderr)
-            os.remove(path)
+            if slowdown and slowdown.active() and not a.dry:
+                if time.time() - start + need >= a.max_minutes * 60:
+                    print(f'[slowdown] 這一輪時間用完還在降速，{vid} 留到下一輪', file=sys.stderr)
+                    stop = True
+                elif not waiting_slow:
+                    print(f'[slowdown] {time.strftime("%F %T")} 全站降速中，{vid} 等解除', file=sys.stderr, flush=True)
+                    waiting_slow = True
+                break
+            if waiting_slow:
+                print(f'[slowdown] {time.strftime("%F %T")} 降速解除，繼續', file=sys.stderr, flush=True)
+                waiting_slow = False
+            todo.pop(0)
+            hearing = '公聽會' in meeting_name(vid)
+            print(f'{vid}: {secs / 60:.0f} 分鐘' + ('（公聽會，單人鏡頭也抓臉）' if hearing else ''), flush=True)
+            if a.dry:
+                continue
+            running[vid] = launch(vid, path, secs, hearing, out_root)
+            LAUNCHED.append(vid)
+        if not running and (stop or not todo or a.dry):
+            break
+        time.sleep(5)
 
+
+LAUNCHED = []          # 這一輪開跑過的影片
+
+
+def launch(vid, path, secs, hearing, out_root):
+    partial = os.path.join(out_root, vid)
+    if os.path.isdir(partial):          # 上一輪中斷留下的半套結果
+        shutil.rmtree(partial)
+    cmd = ['nice', sys.executable, os.path.join(HERE, 'ivod_frames.py'), path, out_root, vid] + (['hearing'] if hearing else [])
+    # 輸出寫暫存檔（同時跑兩支，用 PIPE 沒人讀會塞住）；自己一個 process group：逾時時連同 ffmpeg 一起砍
+    out, err = tempfile.TemporaryFile('w+'), tempfile.TemporaryFile('w+')
+    pr = subprocess.Popen(cmd, stdout=out, stderr=err, text=True, start_new_session=True)
+    return {'vid': vid, 'path': path, 'pr': pr, 'out': out, 'err': err,
+            'deadline': time.time() + min(45 * 60, secs / 2 + 600)}
+
+
+def finish(r, out_root):
+    vid, path, pr = r['vid'], r['path'], r['pr']
+    fail_file = os.path.join(out_root, f'{vid}.fail')
+    partial = os.path.join(out_root, vid)
+    if pr.poll() is None:
+        os.killpg(pr.pid, signal.SIGKILL)
+        pr.wait()
+        ok, msg = False, '逾時'
+    else:
+        r['out'].seek(0)
+        r['err'].seek(0)
+        out, err = r['out'].read(), r['err'].read()
+        ok = pr.returncode == 0
+        msg = (out.strip().splitlines() or [''])[0] if ok else err.strip()[-500:]
+    r['out'].close()
+    r['err'].close()
+    if ok and os.path.exists(os.path.join(out_root, vid, 'result.json')):
+        print(f'{vid}:  {msg}', flush=True)
+        publish(vid)
+        os.remove(path)
+        if os.path.exists(fail_file):
+            os.remove(fail_file)
+        return
+    if os.path.isdir(partial):
+        shutil.rmtree(partial)
+    n = int(open(fail_file).read() or 0) + 1 if os.path.exists(fail_file) else 1
+    open(fail_file, 'w').write(str(n))
+    print(f'{vid}:  失敗第 {n} 次：{msg}', file=sys.stderr)
+    if n >= MAX_FAIL:
+        print(f'  {vid} 失敗 {n} 次，放棄並刪影片', file=sys.stderr)
+        os.remove(path)
 
 if __name__ == '__main__':
     main()

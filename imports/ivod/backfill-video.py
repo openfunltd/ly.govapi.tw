@@ -188,6 +188,11 @@ def run_continue(a):
         if time.time() - start > a.max_minutes * 60 or cache_gb() > a.max_gb:
             break
         if slowdown and slowdown.active():
+            # 每天被降速擋下幾輪（一輪約 5 分鐘），週報給 infra 判斷門檻是否太嚴
+            skips = st.get('slowdown_skips', {})
+            day = time.strftime('%F')
+            skips[day] = skips.get(day, 0) + 1
+            st = state(slowdown_skips=dict(sorted(skips.items())[-30:]))
             print('[slowdown] 全站降速中，這一輪不下載', file=sys.stderr)
             break
         if shutil.disk_usage(VDIR).free < MIN_FREE:
