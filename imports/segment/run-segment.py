@@ -120,6 +120,12 @@ def main():
             out, err = None, f"{meet_id}: 例外 {type(e).__name__}: {str(e)[:200]}"
         if err:
             print("skip", err, file=sys.stderr)
+            # 以前切得出來、現在切不出來（文件改掛到別場等）：舊段落要刪，不然 LYAPI 還留著過期的段落
+            if not dry and (load_state(meet_id) or {}).get("status") == "ok":
+                lyapi_es.delete_by_query(SM.INDEX, {"term": {"meet_id": meet_id}})
+                old = os.path.join(SM.OUT_DIR, f"{meet_id}.json")
+                if os.path.exists(old):
+                    os.remove(old)
             save_state(meet_id, {"version": SM.VERSION, "docs": docs, "status": "skipped", "reason": err, "at": now})
             done += 1
             continue
