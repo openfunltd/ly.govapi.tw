@@ -5,7 +5,7 @@
   - 30 天內（--days）
   - 有 Full 影片的 AI 逐字稿，而且整天完成：本機 ivod-data 當天這場的 Full 影片全部有 whisperx、沒有還在錄的（沒有結束時間），
     最後一支影片結束超過 1 小時（--grace，避免中午休息、下午還要續開時先跑了上午）
-  - 沒有公報逐字稿（LYAPI /speeches 用 會議代碼＋日期 查不到發言）
+  - 這場會議沒有公報逐字稿（本機 imports/gazette/speech-state 沒有對到這場的公報文件；不打 LYAPI）
   - 還沒有 AI 修正版：asr-llm/{會議代碼}/{日期}/{版本}/done.json 不存在，或記錄的影片清單跟現在不一樣（下午又多了一支影片 → 整天重跑）
 
 LLM 這一步用 claude -p（Claude Code 的 claude.ai 登入，算訂閱額度，不是 API 計費）：
@@ -18,7 +18,7 @@ LLM 這一步用 claude -p（Claude Code 的 claude.ai 登入，算訂閱額度�
   .venv/bin/python run-asr-llm.py 委員會-11-6-22-13     # 只跑指定會議（仍照上面條件挑日期）
 cron：cron/5min/asr-llm.php（影片轉錄完成後最快 5 分鐘＋--grace 就開始；沒有要跑的會議日時幾秒就結束）
 """
-import argparse, datetime, glob, json, os, re, shutil, subprocess, sys, time, urllib.parse, urllib.request
+import argparse, datetime, glob, json, os, re, shutil, subprocess, sys, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -89,29 +89,36 @@ def day_ivods(since):
     return out
 
 
-GZ_CACHE = os.path.join(HERE, ".cache", "asr-llm-gazette.json")   # 已確定有公報的 {會議代碼|日期: true}（有了就不會變沒有）
+GZ_STATE = os.path.join(HERE, "..", "gazette", "speech-state")        # import-speech 每份公報文件的狀態檔（meets＝對到的會議）
+GZ_CACHE = os.path.join(HERE, ".cache", "asr-llm-gazette-meets.json")  # {檔名: [mtime, [會議代碼…]]}
 
 
-def has_gazette(meet_id, date, cache):
-    """LYAPI 查這場這天有沒有公報發言。有的記進快取，之後不再查（每 5 分鐘跑一次，不能每次都對每一天打 API）。
-    查詢失敗（429 等）回 None：這一輪先跳過，下一輪再查。"""
-    key = f"{meet_id}|{date}"
-    if cache.get(key):
-        return True
-    if cache.get("_blocked"):          # 這一輪已經被 LYAPI 限流，不再打
-        return None
-    time.sleep(0.5)
-    q = urllib.parse.urlencode({"會議代碼": meet_id, "日期": date, "limit": 1})
+def gazette_meets():
+    """有公報發言的會議代碼（讀本機 speech-state，不打 LYAPI；只重讀修改時間變了的檔）。
+    以會議為單位：公報出來 lymeet 就只顯示公報版，這場會議的每一天都不用再做 AI 修正版。"""
     try:
-        with urllib.request.urlopen(f"{asr_llm.LYAPI}/speeches?{q}", timeout=60) as r:
-            yes = (json.load(r).get("total") or 0) > 0
-    except Exception as e:
-        log(f"查公報失敗（{e}），這一輪先不跑，下一輪再查")
-        cache["_blocked"] = True
-        return None
-    if yes:
-        cache[key] = True
-    return yes
+        cache = json.load(open(GZ_CACHE))
+    except Exception:
+        cache = {}
+    out, changed, seen = set(), False, set()
+    for fn in glob.glob(os.path.join(GZ_STATE, "*.json")):
+        key, mt = os.path.basename(fn), os.path.getmtime(fn)
+        seen.add(key)
+        c = cache.get(key)
+        if not c or c[0] != mt:
+            try:
+                meets = json.load(open(fn, encoding="utf-8")).get("meets") or []
+            except Exception:
+                continue
+            c = cache[key] = [mt, meets]
+            changed = True
+        out.update(c[1])
+    if changed or set(cache) - seen:
+        cache = {k: v for k, v in cache.items() if k in seen}
+        os.makedirs(os.path.dirname(GZ_CACHE), exist_ok=True)
+        json.dump(cache, open(GZ_CACHE + ".tmp", "w"))
+        os.replace(GZ_CACHE + ".tmp", GZ_CACHE)
+    return out
 
 
 def day_dir(meet_id, date, version):
@@ -131,10 +138,7 @@ def candidates(args):
     now = datetime.datetime.now(TZ)
     since = (now - datetime.timedelta(days=args.days)).strftime("%Y-%m-%d")
     out, skipped = [], []
-    try:
-        gz = json.load(open(GZ_CACHE))
-    except Exception:
-        gz = {}
+    gz = gazette_meets()
     for (mid, date), vs in sorted(day_ivods(since).items(), key=lambda x: (x[0][1], x[0][0])):
         if args.meets and mid not in args.meets:
             continue
@@ -157,14 +161,9 @@ def candidates(args):
         if now - last < datetime.timedelta(minutes=args.grace):
             skipped.append((mid, date, f"最後一支影片 {last:%H:%M} 結束，未滿 {args.grace} 分鐘"))
             continue
-        g = has_gazette(mid, date, gz)
-        if g is None or g:
+        if mid in gz:
             continue
         out.append((mid, date, ids))
-    os.makedirs(os.path.dirname(GZ_CACHE), exist_ok=True)
-    gz.pop("_blocked", None)
-    json.dump(gz, open(GZ_CACHE + ".tmp", "w"))
-    os.replace(GZ_CACHE + ".tmp", GZ_CACHE)
     return out, skipped
 
 
