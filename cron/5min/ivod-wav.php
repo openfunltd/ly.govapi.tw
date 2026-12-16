@@ -171,7 +171,8 @@ function download_ts_parallel($m3u8_url, $ts_list, $cache_dir, $proxy_urls) {
 
 // 下載 IVOD 並轉成 WAV
 // Full 影片保留成 mp4（-c copy 只換封裝、不重新編碼），給畫面分析（imports/ivod/ivod_frames.py）用，分析完由它刪掉。
-// 要設 IVOD_VIDEO_DIR 才保留；待分析的影片超過 IVOD_VIDEO_MAX_GB（預設 100）就先不留，免得分析停擺時塞滿硬碟。
+// 要設 IVOD_VIDEO_DIR 才保留；待分析的影片超過 IVOD_VIDEO_MAX_GB（預設 20）或硬碟剩不到 IVOD_VIDEO_MIN_FREE_GB（預設 50）就先不留，免得分析停擺時塞滿系統碟（12/15 爆滿過）。
+// 目錄放不公開的固定位置（例 imports/ivod/video-cache）：lydata/ 會直接公開，/tmp 開機和過期會被清。
 // 保留失敗只記 log，不影響 wav（ASR 照常）
 function keep_video($video_id, $mylist) {
     $dir = getenv('IVOD_VIDEO_DIR');
@@ -180,9 +181,15 @@ function keep_video($video_id, $mylist) {
         if (!is_dir($dir)) mkdir($dir, 0777, true);
         $used = 0;
         foreach (glob("{$dir}/*.mp4") as $f) $used += filesize($f);
-        $max = floatval(getenv('IVOD_VIDEO_MAX_GB') ?: 100) * 1e9;
+        $max = floatval(getenv('IVOD_VIDEO_MAX_GB') ?: 20) * 1e9;
         if ($used > $max) {
             error_log("Full {$video_id}: 待分析影片已有 " . round($used / 1e9, 1) . " GB，這支不保留影片");
+            return;
+        }
+        $free = disk_free_space($dir);
+        $min_free = floatval(getenv('IVOD_VIDEO_MIN_FREE_GB') ?: 50) * 1e9;
+        if ($free !== false and $free < $min_free) {
+            error_log("Full {$video_id}: 硬碟只剩 " . round($free / 1e9, 1) . " GB，這支不保留影片");
             return;
         }
         $mp4 = "{$dir}/{$video_id}.mp4";
@@ -196,6 +203,8 @@ function keep_video($video_id, $mylist) {
         }
         rename("{$mp4}.tmp.mp4", $mp4);
     } catch (Throwable $e) {
+        // 中斷（被砍）時留下的 .tmp.mp4 由 imports/ivod/run-frames.py 清（超過 2 小時沒動）
+        if (isset($mp4)) @unlink("{$mp4}.tmp.mp4");
         error_log("Full {$video_id}: 保留影片失敗: " . $e->getMessage());
     }
 }

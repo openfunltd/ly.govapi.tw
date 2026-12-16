@@ -385,6 +385,9 @@ def analyze(path, out_root, vid, single_faces=False):
               'slides': clean(slides), 'votes': votes, 'cards': clean(cards), 'wall': clean(walls), 'status': clean(boards)}
     with open(os.path.join(od, 'result.json'), 'w', encoding='utf-8') as f:
         json.dump(result, f, ensure_ascii=False)
+    if F.eyes is not None:
+        F.eyes.close()      # 不關的話 Python 結束時 MediaPipe 的解構會印一段例外到 stderr
+        F.eyes = None
     return result
 
 

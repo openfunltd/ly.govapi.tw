@@ -1,0 +1,12 @@
+# ivod_frames.py / run-frames.py 的環境（imports/ivod/.venv）：
+#   python3 -m venv .venv
+#   .venv/bin/pip install -r requirements-frames.txt
+#   .venv/bin/pip install --no-deps mediapipe==1.4.0
+# mediapipe 要 --no-deps：它會拉 opencv-contrib-python 5.x，跟這裡的 opencv 4.x 是同一個 cv2 模組會互相蓋掉；
+# 也不用它要的 sounddevice（只有聲音功能用）。模型用 download-models.sh 下載。
+numpy
+opencv-contrib-python-headless>=4.10,<5
+absl-py
+flatbuffers~=25.9
+matplotlib
+certifi

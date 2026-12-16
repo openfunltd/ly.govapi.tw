@@ -52,6 +52,9 @@ imports/ivod/ivod-gazette-align
 imports/ivod/wav
 imports/ivod/ivod-pyannote
 imports/ivod/models
+imports/ivod/.venv
+imports/ivod/video-cache
+imports/ivod/frames
 imports/meet/meet-proceeding-*
 imports/meet/meet-json
 imports/law/law.pdf
