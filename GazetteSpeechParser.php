@@ -652,9 +652,14 @@ class GazetteSpeechParser
             $prev_short = mb_strlen($line) < $width - 2;
         }
         if ($cur !== '') $paras[] = $cur;
-        // 第一個「主席：」之前是標頭（時間、地點、主席、協商主題），「協商主題：…」的冒號不能被當成發言人
+        // 第一段發言之前是標頭（時間、地點、主席、協商主題），「協商主題：…」的冒號不能被當成發言人。
+        // 第一段發言不一定是「主席：」：共同主持時主席用本名發言（LCIDC01_1097101_00007「林委員奕華：」），
+        // 只認「主席：」的話整份都被換掉、一段發言都沒有。所以「主席：」或「某某委員／院長…：」都算，
+        // 但「出席委員：」「列席…：」「協商…：」這類標頭不算
         foreach ($paras as $i => $para) {
             if (preg_match('#^主席：#u', $para)) break;
+            if (preg_match('#^[^：，、。；]{0,8}(委員|院長|部長|長)[^：，、。；]{0,8}：#u', $para)
+                and !preg_match('#^(出席|列席|協商|時間|地點|紀錄|記錄|主席\s)#u', $para)) break;
             $paras[$i] = str_replace('：', '︰', $para);
         }
         $out = '<html><head><meta http-equiv="Content-Type" content="text/html; charset=utf-8"></head><body>';
