@@ -184,7 +184,7 @@ def legislator(term, name):
         return json.load(open(key, encoding="utf-8"))
     for a in range(6):
         try:
-            req = urllib.request.Request(f"{NG.API}/legislators/{term}/{quote(name)}", headers={"User-Agent": "research-ly-meet/1.0"})
+            req = urllib.request.Request(f"{NG.API}/legislators/{term}/{quote(name)}", headers=NG.headers("research-ly-meet/1.0"))
             d = json.loads(urllib.request.urlopen(req, timeout=60).read())
             json.dump(d, open(key, "w", encoding="utf-8"), ensure_ascii=False)
             time.sleep(1.5)          # 節流：API 會回 429
@@ -349,7 +349,7 @@ def bill(bid):
         return json.load(open(key, encoding="utf-8"))
     for a in range(6):
         try:
-            req = urllib.request.Request(f"{NG.API}/bills/{quote(bid)}", headers={"User-Agent": "research-ly-meet/1.0"})
+            req = urllib.request.Request(f"{NG.API}/bills/{quote(bid)}", headers=NG.headers("research-ly-meet/1.0"))
             d = json.loads(urllib.request.urlopen(req, timeout=60).read())
             json.dump(d, open(key, "w", encoding="utf-8"), ensure_ascii=False)
             time.sleep(1.5)          # 節流
@@ -430,7 +430,7 @@ def api_get(path, params, key):
     for a in range(6):
         try:
             d = json.loads(urllib.request.urlopen(urllib.request.Request(
-                url, headers={"User-Agent": "research-ly-meet/1.0"}), timeout=60).read())
+                url, headers=NG.headers("research-ly-meet/1.0")), timeout=60).read())
             json.dump(d, open(key, "w", encoding="utf-8"), ensure_ascii=False)
             time.sleep(1.5)
             return d
@@ -1170,7 +1170,7 @@ def fetch_txt(d):
             NG._throttle()
             body = urllib.request.urlopen(urllib.request.Request(
                 quote(f"{NG.API}/gazette_agenda_doc/{d}/txt", safe=":/"),
-                headers={"User-Agent": "research-ly-meet/1.0 (caucus)"}), timeout=120).read().decode("utf-8")
+                headers=NG.headers()), timeout=120).read().decode("utf-8")
             open(key, "w", encoding="utf-8").write(body)
             return body
         except Exception as e:

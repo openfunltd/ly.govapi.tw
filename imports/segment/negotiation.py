@@ -37,6 +37,15 @@ JUNK = re.compile(r"發言紀錄索引|勘誤")
 
 
 # ---------------------------------------------------------------- fetch
+def headers(ua="research-ly-meet/1.0 (caucus)"):
+    """API 請求 header；有 OPENFUN_TOKEN 就帶上（沒帶 token 會被限流 429）。呼叫時才讀環境變數，
+    segment_meet 在 import 之後才從 config.php 設 OPENFUN_TOKEN 也拿得到。"""
+    h = {"User-Agent": ua}
+    if os.environ.get("OPENFUN_TOKEN"):
+        h["Authorization"] = f"Bearer {os.environ['OPENFUN_TOKEN']}"
+    return h
+
+
 def _throttle():
     """跨行程節流：本工具同時開多個行程時，也保證兩次實際請求間隔 ≥ SLEEP 秒。"""
     os.makedirs(CACHE, exist_ok=True)
@@ -66,7 +75,7 @@ def fetch(url, tries=6):
         try:
             _throttle()
             req = urllib.request.Request(quote(url, safe=":/?&=%,"),
-                                         headers={"User-Agent": "research-ly-meet/1.0 (caucus)"})
+                                         headers=headers())
             body = urllib.request.urlopen(req, timeout=120).read()
             d = json.loads(body)
             open(key, "wb").write(body)
