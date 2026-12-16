@@ -15,13 +15,13 @@ foreach ([
     'gazette/crawl.php',
     'gazette/crawl-doc.php',
     'gazette/parse-vote.php',
-    'gazette/parse-sub-documents.py',  // 公報網頁 → 各子文件的 PDF 與頁碼（gazette-data 的 sub_documents），meet 的 enrich-gazette-pdf-links 靠它補 pdf_url；只看最新 30 本，全量要手動跑 --missing
+    'gazette/parse-sub-documents.py',  // 公報網頁 → 各子文件的 PDF 與頁碼（gazette-data 的 sub_documents），meet 的 enrich-gazette-pdf-links 靠它補 pdf_url；--missing：還沒有子文件、或公報網頁重抓過的才解析（只解析網頁，不連網）
 ] as $script) {
     $cmd = sprintf("php %s",
         escapeshellarg(__DIR__ . '/../../imports/' . $script)
     );
     if (substr($script, -3) == '.py') {
-        $cmd = sprintf("python3 %s --missing --recent 30",
+        $cmd = sprintf("python3 %s --missing",
             escapeshellarg(__DIR__ . '/../../imports/' . $script)
         );
     }

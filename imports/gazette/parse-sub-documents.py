@@ -7,8 +7,8 @@ parse-sub-documents.py
 Usage:
   python3 parse-sub-documents.py             # 更新所有
   python3 parse-sub-documents.py 1149101 ... # 更新指定 gazette_id
-  python3 parse-sub-documents.py --missing   # 只處理還沒有 sub_documents 的公報
-  python3 parse-sub-documents.py --missing --recent 30  # 只看最新 30 本公報（cron 用，避免每次掃全部 gazette-data）
+  python3 parse-sub-documents.py --missing   # 只處理還沒有 sub_documents、或公報網頁比 gazette-data 新（重抓過）的公報（cron 用）
+  python3 parse-sub-documents.py --missing --recent 30  # 只看最新 30 本公報
 """
 
 import sys, json, os, re, glob
@@ -132,12 +132,15 @@ if __name__ == '__main__':
             return (int(g[:3]), int(g[3:-2]), int(g[-2:])) if g.isdigit() and len(g) >= 7 else (0, 0, 0)
         ids = sorted(ids, key=vol_key)[-recent:]
     if missing_only:
-        def has_subs(gid):
+        def need(gid):
             path = os.path.join(DATA_DIR, f'{gid}.json')
             if not os.path.exists(path):
-                return True  # 沒有 gazette-data 的不處理
-            return bool(json.load(open(path, encoding='utf-8')).get('sub_documents'))
-        ids = [gid for gid in ids if not has_subs(gid)]
+                return False  # 沒有 gazette-data 的不處理
+            # 舊公報的網頁之後重抓（補抓、重新出版）也要重新解析，不能只看有沒有 sub_documents
+            if os.path.getmtime(os.path.join(HTML_DIR, f'{gid}.html')) > os.path.getmtime(path):
+                return True
+            return not json.load(open(path, encoding='utf-8')).get('sub_documents')
+        ids = [gid for gid in ids if need(gid)]
 
     updated = unchanged = skipped = 0
     for gid in ids:
