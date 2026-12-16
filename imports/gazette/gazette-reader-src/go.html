@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>立法院公報閱讀器</title>
+<style>body{font-family:-apple-system,"PingFang TC","Microsoft JhengHei","Noto Sans TC",sans-serif;margin:3em auto;max-width:36em;padding:0 1em;color:#333}</style>
+</head>
+<body>
+<p id="msg">正在開啟公報…</p>
+<script>
+/*
+ * 公報閱讀器轉址：go.html?g={公報編號}&p={公報印刷頁碼}[&f={官方 PDF 網址}]
+ * 讀那冊的 index.json，把印刷頁碼換成 PDF 頁次，轉到 {公報編號}/{PDF 頁次}.html。
+ * 那冊還沒轉好（沒有 index.json）時轉到 f（只接受立法院網站的網址），沒有 f 就轉到立法院的公報網頁。
+ */
+(function () {
+  var q = new URLSearchParams(location.search);
+  var g = q.get('g') || '', p = parseInt(q.get('p'), 10), f = q.get('f') || '';
+  var msg = document.getElementById('msg');
+  if (!/^[0-9]{7,8}$/.test(g)) { msg.textContent = '公報編號不正確。'; return; }
+  var official = function () {
+    if (/^https:\/\/ppg\.ly\.gov\.tw\//.test(f)) return f;
+    var m = g.match(/^([0-9]{3})([0-9]{2,3})([0-9]{2})$/);
+    return 'https://ppg.ly.gov.tw/ppg/publications/official-gazettes/' + m[1] + '/' + ('0' + parseInt(m[2], 10)).slice(-2) + '/' + m[3] + '/details';
+  };
+  fetch(g + '/index.json').then(function (r) {
+    if (!r.ok) throw new Error('no index');
+    return r.json();
+  }).then(function (ix) {
+    var n = 1;
+    if (p) {
+      // 印刷頁碼 → PDF 頁次；沒有剛好那頁（例如整頁表格沒印頁碼）就取最接近、不超過的那頁
+      var best = null;
+      (ix.printed || []).forEach(function (v, i) { if (v != null && v <= p && (best == null || v > ix.printed[best])) best = i; });
+      if (best != null) n = best + 1;
+    }
+    location.replace(g + '/' + n + '.html' + location.hash);
+  }).catch(function () {
+    msg.textContent = '這冊公報還沒有閱讀器頁面，正在轉到立法院網站…';
+    location.replace(official());
+  });
+})();
+</script>
+</body>
+</html>

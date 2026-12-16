@@ -28,8 +28,8 @@ $force = (bool)getenv('force');
 $index_only = (bool)getenv('index_only');
 $sleep = intval(getenv('sleep'));
 
-// reader.js／reader.css 每次都更新（很小）
-foreach (['reader.js', 'reader.css'] as $f) {
+// reader.js／reader.css／go.html（印刷頁碼轉址）每次都更新（很小）
+foreach (['reader.js', 'reader.css', 'go.html'] as $f) {
     copy(__DIR__ . "/gazette-reader-src/{$f}", "{$out_root}/{$f}");
 }
 
