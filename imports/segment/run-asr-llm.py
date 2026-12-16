@@ -16,7 +16,7 @@ LLM 這一步用 claude -p（Claude Code 的 claude.ai 登入，算訂閱額度�
   .venv/bin/python run-asr-llm.py --dry-run            # 只列出會跑哪些會議日
   .venv/bin/python run-asr-llm.py                      # 全部跑
   .venv/bin/python run-asr-llm.py 委員會-11-6-22-13     # 只跑指定會議（仍照上面條件挑日期）
-cron：cron/3hr/asr-llm.php
+cron：cron/5min/asr-llm.php（影片轉錄完成後最快 5 分鐘＋--grace 就開始；沒有要跑的會議日時幾秒就結束）
 """
 import argparse, datetime, glob, json, os, re, shutil, subprocess, sys, time, urllib.parse, urllib.request
 
@@ -28,6 +28,7 @@ PY = sys.executable
 USAGE_LOG = os.path.join(asr_llm.OUT_DIR, "usage.jsonl")
 RUN_LOG = os.path.join(asr_llm.OUT_DIR, "run.log")          # cron 也寫這裡（固定位置）
 CHUNK_TIMEOUT = 600      # 一片最多 10 分鐘，超過就砍掉算失敗
+COOLDOWN = os.path.join(asr_llm.OUT_DIR, "cooldown")   # 有失敗後 1 小時內不跑（5 分鐘一次的 cron，登入過期時才不會每 5 分鐘通知一次）
 MAX_FAILS = 3            # 同一片累計失敗幾次就不再試（記在 fails.json，刪掉該檔可重試）
 LAST_ERR = []
 TZ = datetime.timezone(datetime.timedelta(hours=8))
@@ -54,30 +55,63 @@ def parse_t(s):
         return None
 
 
+IVOD_CACHE = os.path.join(HERE, ".cache", "asr-llm-ivods.json")   # {檔名: [mtime, 會議代碼, 日期, 開始, 結束, 有 whisperx]}
+
+
 def day_ivods(since):
-    """本機 ivod-data → {(會議代碼, 日期): [Full 影片 ...]}，只取 since 之後的日期。"""
-    out = {}
+    """本機 ivod-data → {(會議代碼, 日期): [Full 影片 ...]}，只取 since 之後的日期。
+    每 5 分鐘跑一次：ivod-data 檔案很大，只重讀修改時間變了的（快取在 .cache/asr-llm-ivods.json）。"""
+    try:
+        cache = json.load(open(IVOD_CACHE))
+    except Exception:
+        cache = {}
+    out, changed = {}, False
     for fn in glob.glob(os.path.join(HERE, "..", "ivod", "ivod-data", "*.json")):
-        try:
-            d = json.load(open(fn, encoding="utf-8"))
-        except Exception:
+        key, mt = os.path.basename(fn), os.path.getmtime(fn)
+        c = cache.get(key)
+        if not c or c[0] != mt:
+            try:
+                d = json.load(open(fn, encoding="utf-8"))
+            except Exception:
+                continue
+            mid = (d.get("meet") or {}).get("id") if d.get("type") == "Full" else None
+            c = cache[key] = [mt, mid, d.get("date"), d.get("start_time"), d.get("end_time"),
+                              bool((d.get("transcript") or {}).get("whisperx"))]
+            changed = True
+        _, mid, date, st, en, wx = c
+        if not mid or (date or "") < since:
             continue
-        if d.get("type") != "Full" or (d.get("date") or "") < since:
-            continue
-        mid = (d.get("meet") or {}).get("id") or (d.get("meet") or {}).get("會議代碼")
-        if not mid:
-            continue
-        out.setdefault((mid, d["date"]), []).append({
-            "id": d["id"], "start": parse_t(d.get("start_time")), "end": parse_t(d.get("end_time")),
-            "whisperx": bool((d.get("transcript") or {}).get("whisperx")),
-        })
+        out.setdefault((mid, date), []).append({"id": int(key[:-5]), "start": parse_t(st), "end": parse_t(en), "whisperx": wx})
+    if changed:
+        os.makedirs(os.path.dirname(IVOD_CACHE), exist_ok=True)
+        json.dump(cache, open(IVOD_CACHE + ".tmp", "w"))
+        os.replace(IVOD_CACHE + ".tmp", IVOD_CACHE)
     return out
 
 
-def has_gazette(meet_id, date):
+GZ_CACHE = os.path.join(HERE, ".cache", "asr-llm-gazette.json")   # 已確定有公報的 {會議代碼|日期: true}（有了就不會變沒有）
+
+
+def has_gazette(meet_id, date, cache):
+    """LYAPI 查這場這天有沒有公報發言。有的記進快取，之後不再查（每 5 分鐘跑一次，不能每次都對每一天打 API）。
+    查詢失敗（429 等）回 None：這一輪先跳過，下一輪再查。"""
+    key = f"{meet_id}|{date}"
+    if cache.get(key):
+        return True
+    if cache.get("_blocked"):          # 這一輪已經被 LYAPI 限流，不再打
+        return None
+    time.sleep(0.5)
     q = urllib.parse.urlencode({"會議代碼": meet_id, "日期": date, "limit": 1})
-    with urllib.request.urlopen(f"{asr_llm.LYAPI}/speeches?{q}", timeout=60) as r:
-        return (json.load(r).get("total") or 0) > 0
+    try:
+        with urllib.request.urlopen(f"{asr_llm.LYAPI}/speeches?{q}", timeout=60) as r:
+            yes = (json.load(r).get("total") or 0) > 0
+    except Exception as e:
+        log(f"查公報失敗（{e}），這一輪先不跑，下一輪再查")
+        cache["_blocked"] = True
+        return None
+    if yes:
+        cache[key] = True
+    return yes
 
 
 def day_dir(meet_id, date, version):
@@ -97,6 +131,10 @@ def candidates(args):
     now = datetime.datetime.now(TZ)
     since = (now - datetime.timedelta(days=args.days)).strftime("%Y-%m-%d")
     out, skipped = [], []
+    try:
+        gz = json.load(open(GZ_CACHE))
+    except Exception:
+        gz = {}
     for (mid, date), vs in sorted(day_ivods(since).items(), key=lambda x: (x[0][1], x[0][0])):
         if args.meets and mid not in args.meets:
             continue
@@ -119,9 +157,14 @@ def candidates(args):
         if now - last < datetime.timedelta(minutes=args.grace):
             skipped.append((mid, date, f"最後一支影片 {last:%H:%M} 結束，未滿 {args.grace} 分鐘"))
             continue
-        if has_gazette(mid, date):
+        g = has_gazette(mid, date, gz)
+        if g is None or g:
             continue
         out.append((mid, date, ids))
+    os.makedirs(os.path.dirname(GZ_CACHE), exist_ok=True)
+    gz.pop("_blocked", None)
+    json.dump(gz, open(GZ_CACHE + ".tmp", "w"))
+    os.replace(GZ_CACHE + ".tmp", GZ_CACHE)
     return out, skipped
 
 
@@ -200,9 +243,25 @@ def main():
     ap.add_argument("--max-minutes", type=int, default=90, help="這一輪最多跑多久（到了就不開新的片，下一輪接著做）")
     args = ap.parse_args()
 
+    if not args.dry_run:
+        # 手動跑和 cron 同時跑會變成兩個 claude -p、搶同一片：用檔案鎖，拿不到就直接結束
+        import fcntl
+        global _LOCK
+        _LOCK = open(os.path.join(asr_llm.OUT_DIR, ".lock"), "w")
+        try:
+            fcntl.flock(_LOCK, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            print("另一個 run-asr-llm.py 正在跑，這次不跑")
+            return 0
+    if not args.dry_run and not args.meets and os.path.exists(COOLDOWN) and time.time() < os.path.getmtime(COOLDOWN):
+        return 0
     todo, skipped = candidates(args)
-    for mid, date, why in skipped:
-        log(f"略過 {mid} {date}：{why}")
+    if args.dry_run:
+        for mid, date, why in skipped:
+            log(f"略過 {mid} {date}：{why}")
+    if not todo and not args.dry_run:
+        return 0               # 5 分鐘一次，沒事就安靜結束，不寫 log
+
     def state(m, d):
         dd = day_dir(m, d, args.version)
         if not os.path.exists(os.path.join(dd, "manifest.json")):
@@ -238,7 +297,7 @@ def main():
             break
         if nfail:
             failed.append((mid, date))
-            continue
+            break          # 有一片失敗就先停（多半是登入過期或額度用完，其他片也會失敗），冷卻後再試
         asr_llm.assemble(mid, date, args.version)
         json.dump({"ivods": ids, "time": datetime.datetime.now(TZ).isoformat(timespec="seconds")},
                   open(done, "w", encoding="utf-8"))
@@ -252,6 +311,8 @@ def main():
     if stopped:
         log(f"到了這一輪的時間上限 {args.max_minutes} 分鐘，剩下的下一輪接著做")
     if failed:
+        open(COOLDOWN, "w").close()
+        os.utime(COOLDOWN, (time.time() + 3600, time.time() + 3600))
         # 非 0 結束 → run.php 記進 logs-cron → cron/5min/post-error-to-slack.php 把最後 10 行 stdout 發到 Slack
         log("AI 修正版有失敗（下一輪再補；同一片失敗 3 次就不再試）：" + " ".join(f"{m} {d}" for m, d in failed))
         if LAST_ERR:
