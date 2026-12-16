@@ -12,6 +12,8 @@
   - 待補清單從 ivod-data 建一次存 backfill-video-queue.json，一天重建一次（ivod-data 十萬個檔，不每輪掃）
   - 已分析／已下載／失敗 3 次的跳過，所以中斷了下一輪會從沒補到的接著補，不另記進度
   - video-cache 待分析超過 --max-gb、全站降速中：這一輪直接結束，下一輪再看（不在 cron 裡空等）
+  - 單支影片的問題不擋整條佇列：播放頁顯示「不存在的網頁」（影片下架）直接記失敗 3 次永久跳過，
+    播放頁／清單格式不對（找不到 m3u8、chunklist）記失敗 1 次，都接著下載下一支
   - 下載失敗（IVOD 回錯誤或逾時）就停這一輪並退避：10 分鐘、30 分鐘、1.5 小時…最多 6 小時，成功一支就歸零
     （狀態存 backfill-video-state.json）
   - 每天新影片的 ivod-wav／ivod-frames 優先：run-frames.py 由新到舊分析，新影片會排在回補的前面
@@ -37,6 +39,13 @@ QUEUE = os.path.join(HERE, 'backfill-video-queue.json')
 STATE = os.path.join(HERE, 'backfill-video-state.json')
 
 
+class VideoError(Exception):
+    """這支影片本身的問題（下架、頁面格式不對），不是 IVOD 連線出錯：記在這支的 .fail，不退避"""
+    def __init__(self, msg, gone=False):
+        super().__init__(msg)
+        self.gone = gone
+
+
 def get(url, tries=5):
     for a in range(tries):
         try:
@@ -50,13 +59,21 @@ def get(url, tries=5):
 def segments(vid):
     """Full 1M 的 TS 分段網址：播放頁 → playlist.m3u8（主清單）→ chunklist → .ts（只收 .ts，見 ivod-wav.php 的事故說明）"""
     page = get(f'https://ivod.ly.gov.tw/Play/Full/1M/{vid}').decode()
-    m3u8 = re.search(r'readyPlayer\("([^"]+\.m3u8)"', page).group(1)
+    m = re.search(r'readyPlayer\("([^"]+\.m3u8)"', page)
+    if not m:
+        if '不存在的網頁' in page:
+            raise VideoError('播放頁顯示「不存在的網頁」', gone=True)
+        raise VideoError('播放頁沒有 readyPlayer')
+    m3u8 = m.group(1)
     base = m3u8.rsplit('/', 1)[0] + '/'
-    chunk = re.search(r'^(chunklist[^\s]+\.m3u8)', get(m3u8).decode(), re.M).group(1)
+    m = re.search(r'^(chunklist[^\s]+\.m3u8)', get(m3u8).decode(), re.M)
+    if not m:
+        raise VideoError('主清單裡沒有 chunklist')
+    chunk = m.group(1)
     lines = [l.strip() for l in get(base + chunk).decode().splitlines()]
     ts = [l for l in lines if l and not l.startswith('#')]
     if not ts or any('.m3u8' in t or '.ts' not in t for t in ts):
-        raise RuntimeError('媒體清單不是 TS 分段')
+        raise VideoError('媒體清單不是 TS 分段')
     return [base + t for t in ts]
 
 
@@ -202,6 +219,13 @@ def run_continue(a):
         t0 = time.time()
         try:
             n = download(vid)
+        except VideoError as e:
+            k = 3 if e.gone else (int(open(fail).read() or 0) if os.path.exists(fail) else 0) + 1
+            os.makedirs(FDIR, exist_ok=True)
+            with open(fail, 'w') as fh:
+                fh.write(str(k))
+            print(f'{vid}: {e}，記失敗 {k} 次{"（不再嘗試）" if k >= 3 else ""}，換下一支', file=sys.stderr, flush=True)
+            continue
         except Exception as e:
             errors = st['errors'] + 1
             wait = min(21600, 600 * 3 ** (errors - 1))
