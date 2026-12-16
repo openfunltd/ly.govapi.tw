@@ -54,7 +54,13 @@ R_TOPIC = re.compile(
     # 「首先，我要請教各位委員，有關勞動部…」「再來，有關內政部組織法修正草案的部分」（1024701_00013）
     rf'|(?:首先|再來|接下來|接著)[，,]?[^。？]{{0,16}}有關[^。？]{{2,40}}(?:法|條例|草案|部分)'
     # 「處理第二十四條。」「處理第二十八條之一。」（1045102_00009，主席逐條處理時的短句）
-    rf'|^(?:現在)?(?:處理|進行|討論|審查)第[{CN}\d]+條(?:之[{CN}\d]+)?[。，]?$')
+    rf'|^(?:現在)?(?:處理|進行|討論|審查)第[{CN}\d]+條(?:之[{CN}\d]+)?[。，]?$'
+    # 討論完進入逐條：「現在進行逐條協商。」「現在先處理排序一、第二百七十一條的部分」（黨團協商-2025071433）
+    rf'|現在(?:開始)?進行逐條(?:協商|討論|審查)'
+    # 自由討論中主席帶到下一條：「這樣下去就要進行第六十九條」（黨團協商-2026082028）
+    rf'|(?:就要|下去要|接著要|再來要)(?:進行|處理|討論)第[{CN}\d]+條'
+    rf'|(?:現在)?先?(?:處理|進行)(?:審查)?排序[{CN}\d]+')
+R_RESUME = re.compile(r'(?:^|。|\s)(?:現在)?繼續開會')
 R_OPEN = re.compile(r'現在開會|開始開會|開始協商')       # 開場白裡的「今天我們協商…」不是換題
 R_INTERRUPTED = re.compile(r'(?:……|…|⋯⋯)\s*$')        # 話被打斷的換題句（1024701_00013 [158][176]），後面其實還在談上一案
 R_LAW = re.compile(r'「([^」]{2,40})」|([一-鿿、]{2,30}?(?:組織法|條例|通則|法|預算案))')
@@ -68,7 +74,8 @@ def law_key(sentence):
     m = R_LAWKEY.search(sentence)
     if not m:
         return None
-    return re.sub(r'^.*(?:是|有關|針對|處理|討論|審查|進行|就是|關於)', '', m.group(1)) or m.group(1)
+    # 「委員賴士葆等20人擬具中華民國刑法第…」會抓成「人擬具中華民國刑法」：擬具、審議、提案之前的也去掉（黨團協商-2025071433）
+    return re.sub(r'^.*(?:是|有關|針對|處理|討論|審查|進行|就是|關於|擬具|審議|提案|函請)', '', m.group(1)) or m.group(1)
 
 
 def topic_name(sentence):
@@ -953,6 +960,12 @@ def cut_sections(body):
             else:
                 bounds.append((k, "換題", sent))
             continue
+        # 休息後繼續開會：另起一段（休息前後常換題或換人，例 黨團協商-2025071433 休息 18 分鐘後法務部提新版本）
+        if k > 0 and R_RESUME.search(t):
+            # 「休息（14時16分）／繼續開會（14時34分）」和下一段「現在繼續開會。」是同一次：前 3 段內已有就不重複
+            if not any(b[1] == "休息" and k - b[0] <= 3 for b in bounds):
+                bounds.append((k, "休息", "休息後繼續開會"))
+            continue
         if R_CALL.search(t):
             nxt = next((w for _, w, _ in body[k + 1:k + 6] if is_say(w) and w != "主席"), None)
             if nxt:
@@ -1007,7 +1020,9 @@ def cut_sections(body):
         if not part:
             continue
         if kind == "換題":
-            topic = law_key(label) or topic_name(label)
+            # 換條：議題記「（法律）第X條」，不要整句（「排序一、第二百七十一條的部分，逐條協商議決的結果」）
+            art = (R_ARTICLE.findall(label) or [None])[0]
+            topic = (((law_key(label) or "") + art) if art else None) or law_key(label) or topic_name(label)
         spk = collections.Counter(w for _, w, _ in part if is_say(w))
         chair_txt = " ".join(t for _, w, t in part if w == "主席")
         all_txt = " ".join(t for _, w, t in part if is_say(w))
@@ -1034,8 +1049,8 @@ def cut_sections(body):
             tags.append("簽名")
         if re.search(r'表決', chair_txt) and re.search(r'送院會表決|院會表決', chair_txt):
             tags.append("送院會表決")
-        name = {"開場": "開場", "點名": label, "結論": label, "討論": label,
-                "換題": f"〔換題〕{label[:36]}" + (f" → {caller}" if caller else "")}[kind]
+        name = {"開場": "開場", "點名": label, "結論": label, "討論": label, "休息": label,
+                "換題": f"〔換題〕{(topic if kind == '換題' and topic else label)[:36]}" + (f" → {caller}" if caller else "")}[kind]
         secs.append({"name": name, "kind": kind, "start": part[0][0], "end": part[-1][0], "段數": len(part),
                      "發言人": [w for w, _ in spk.most_common()], "tags": tags,
                      "sample": next((t for _, w, t in part if is_say(w) and w != "主席"), part[0][2])[:150],
@@ -1391,7 +1406,7 @@ def print_com_stats(cs):
 
 
 # ---------------------------------------------------------------- Ronny 版閱覽器（build_browser.py）
-SEC_TYPE = {"開場": "開場", "點名": "發言", "換題": "主席換題", "結論": "協商結論", "討論": "宣讀後討論"}
+SEC_TYPE = {"開場": "開場", "點名": "發言", "換題": "主席換題", "結論": "協商結論", "討論": "宣讀後討論", "休息": "休息後繼續開會"}
 
 
 def coms_str(coms):

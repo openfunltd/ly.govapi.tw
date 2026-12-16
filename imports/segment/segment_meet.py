@@ -202,7 +202,7 @@ def unit_kind(segmenter, session_kind, sec_type, name, vote=False, role=None):
             return "procedure"
         return "person"
     if segmenter == "黨團協商":
-        return {"開場": "procedure", "討論": "procedure", "點名": "person", "換題": "case", "結論": "stage"}.get(sec_type, "stage")
+        return {"開場": "procedure", "討論": "procedure", "休息": "procedure", "點名": "person", "換題": "case", "結論": "stage"}.get(sec_type, "stage")
     return "stage"
 
 
@@ -302,6 +302,18 @@ def from_caucus(lcidc, r):
             refs = [(lcidc, flat_to_block[k]) for k in range(base + sec["start"], base + sec["end"] + 1) if k < len(flat_to_block)]
             secs.append({"type": SC.SEC_TYPE.get(sec["kind"], sec["kind"]), "name": sec["name"], "tags": list(sec.get("tags", [])), "vote": None,
                          "unit_kind": unit_kind("黨團協商", "", sec["kind"], sec["name"]), "refs": refs})
+        # 主席又點了同一個人（「更正！…在林宜瑾委員發言完畢後」）會切出連續兩段同一人：議題沒變就併成一段（2026 年約 13% 的段是這樣）
+        merged = []
+        for sec in secs:
+            prev = merged[-1] if merged else None
+            topics = lambda x: {t for t in x["tags"] if t.startswith("議題：")}
+            if (prev and prev["unit_kind"] == "person" and sec["unit_kind"] == "person" and prev["name"] == sec["name"]
+                    and (not topics(sec) or topics(sec) == topics(prev))):
+                prev["refs"] += [r for r in sec["refs"] if r not in prev["refs"]]
+                prev["tags"] += [t for t in sec["tags"] if t not in prev["tags"]]
+                continue
+            merged.append(sec)
+        secs = merged
         for a in s.get("attachments") or []:
             secs.append({"type": "書面資料", "name": a["name"], "tags": [], "vote": None, "unit_kind": "attachment", "refs": [(lcidc, None)]})
         topic = (s.get("協商主題") or [""])[0][:80]
