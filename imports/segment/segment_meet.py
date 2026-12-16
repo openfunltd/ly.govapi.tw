@@ -476,6 +476,27 @@ def run_caucus(lcidc):
     return {"meet_id": meet_id, "meet_type": "黨團協商", "segmenter": segmenter, "extra": extra, "sections": docs}, None
 
 
+def run_caucus_docs(lcidcs):
+    """一場黨團協商的幾份紀錄（公報文件或 dangtuan PDF）各自切，併成一場（session_no 往後接）。
+    回傳 ({meet_id: out}, [錯誤訊息])：文件指到不同會議時各自一份。"""
+    merged, errs = {}, []
+    for ident in sorted(lcidcs):
+        out, err = run_caucus(ident)
+        if err:
+            errs.append(err)
+            continue
+        if out["meet_id"] in merged:
+            base = merged[out["meet_id"]]
+            off = max((d["session_no"] for d in base["sections"]), default=0)
+            for d in out["sections"]:
+                d["session_no"] += off
+                d["id"] = f"{out['meet_id']}|{d['session_no']}|{d['section_no']}"
+            base["sections"] += out["sections"]
+        else:
+            merged[out["meet_id"]] = out
+    return merged, errs
+
+
 def summarize(out):
     secs = out["sections"]
     mapped = sum(1 for d in secs if d["block_count"])
@@ -503,21 +524,8 @@ def main():
         for other in caucus_siblings(ident):
             if other not in caucus:
                 caucus.append(other)
-    merged = {}
-    for ident in sorted(caucus):
-        out, err = run_caucus(ident)
-        if err:
-            results.append((None, err))
-            continue
-        if out["meet_id"] in merged:
-            base = merged[out["meet_id"]]
-            off = max((d["session_no"] for d in base["sections"]), default=0)
-            for d in out["sections"]:
-                d["session_no"] += off
-                d["id"] = f"{out['meet_id']}|{d['session_no']}|{d['section_no']}"
-            base["sections"] += out["sections"]
-        else:
-            merged[out["meet_id"]] = out
+    merged, errs = run_caucus_docs(caucus)
+    results += [(None, e) for e in errs]
     results += [(o, None) for o in merged.values()]
     for out, err in results:
         if err:

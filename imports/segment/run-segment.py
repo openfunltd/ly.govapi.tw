@@ -22,7 +22,8 @@ import segment_meet as SM
 
 SPEECH_STATE = os.path.join(HERE, "..", "gazette", "speech-state")
 STATE_DIR = os.path.join(HERE, "segment-state")
-SUPPORTED = ("院會", "委員會", "聯席會議", "公聽會", "臨時會院會", "臨時會委員會", "臨時會聯席會議")  # 臨時會的 會議種類 和常會相同，切分器直接適用；全院委員會還沒接
+SUPPORTED = ("院會", "委員會", "聯席會議", "公聽會", "臨時會院會", "臨時會委員會", "臨時會聯席會議", "黨團協商")  # 臨時會的 會議種類 和常會相同，切分器直接適用；全院委員會還沒接
+# 黨團協商以紀錄文件切（公報「黨團協商」章節，或沒有公報版的 ppg 附件 PDF dangtuan-…），一場幾份併成一場（segment_meet.run_caucus_docs）
 
 
 def speech_docs_by_meet():
@@ -82,13 +83,16 @@ def main():
     limit = int(os.environ.get("limit") or 30)
     only = os.environ.get("only_meet")
     dry = bool(os.environ.get("dry"))
+    only_type = os.environ.get("only_type")      # 例 only_type=黨團協商 limit=1000：補跑某一類
     by_meet, imported = speech_docs_by_meet()
     todo = []
     for meet_id, docs in sorted(by_meet.items()):
         if only and meet_id != only:
             continue
-        if meet_id.startswith("dangtuan-") or meet_id.startswith("黨團協商-"):
-            continue      # 黨團協商走 ppg 附件 PDF，切分器還沒接（見 README）
+        if meet_id.startswith("dangtuan-"):
+            continue
+        if only_type and not meet_id.startswith(only_type):
+            continue
         if not meet_id.startswith(SUPPORTED):
             continue
         why = "指定" if only else needs_run(meet_id, docs, load_state(meet_id), imported.get(meet_id))
@@ -106,7 +110,12 @@ def main():
             break
         now = datetime.datetime.now().astimezone().isoformat()
         try:
-            out, err = SM.run_meet(meet_id)
+            if meet_id.startswith("黨團協商-"):
+                merged, errs = SM.run_caucus_docs(list(docs))
+                out = merged.get(meet_id)
+                err = None if out else (f"{meet_id}: " + ("；".join(errs) if errs else "文件沒有對到這場會議"))
+            else:
+                out, err = SM.run_meet(meet_id)
         except Exception as e:      # 切分器對某一場炸掉不要擋住整輪；記下來下次版本變了再試
             out, err = None, f"{meet_id}: 例外 {type(e).__name__}: {str(e)[:200]}"
         if err:
