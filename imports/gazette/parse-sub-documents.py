@@ -126,8 +126,11 @@ if __name__ == '__main__':
         ids = [os.path.basename(p).replace('.html', '')
                for p in glob.glob(os.path.join(HTML_DIR, '*.html'))]
     if recent:
-        # 公報編號 = 卷(3)+期(2)+冊(2)，排序後取最後幾本就是最新的
-        ids = sorted(ids, key=lambda g: (len(g), g))[-recent:]
+        # 公報編號 = 卷(3)+期(2～3)+冊(2)，依卷、期、冊的數字排序後取最後幾本就是最新的
+        # （不能先比長度：期數過百的 8 碼編號（例 11410603 = 114 卷 106 期 3 冊）會永遠排在最後，擠掉之後的新公報）
+        def vol_key(g):
+            return (int(g[:3]), int(g[3:-2]), int(g[-2:])) if g.isdigit() and len(g) >= 7 else (0, 0, 0)
+        ids = sorted(ids, key=vol_key)[-recent:]
     if missing_only:
         def has_subs(gid):
             path = os.path.join(DATA_DIR, f'{gid}.json')
