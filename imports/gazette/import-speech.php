@@ -129,8 +129,80 @@ while (count($ret->hits->hits)) {
     $ret = Elastic::dbQuery('/_search/scroll', 'POST', json_encode(['scroll' => '5m', 'scroll_id' => $ret->_scroll_id]));
 }
 
+// ---- 黨團協商（公報版）：公報目錄「黨團協商」類的章節（gazette-agenda-data 的 section），用日期＋協商主題對到 黨團協商-{會議編號} ----
+// 會議的公報發言紀錄不列黨團協商，所以在這裡自己對。公報版是 Word 檔、有頁碼，同一場有公報版就不用下面 ppg 附件的 PDF。
+// 例：黨團協商-2025071433 會議頁沒有附件，紀錄刊在公報 1146701_00008（第 407–422 頁）。
+// 一場可能分好幾冊（總預算協商「後接第三冊」），每冊各對一次。
+// gazette_dangtuan_from=民國年：只做那年以後的公報（試跑用；預設全部）
+$gz_dangtuan_meets = [];
+if (!getenv('meet_type') or getenv('meet_type') === '黨團協商') {
+    $from_year = getenv('gazette_dangtuan_from') !== false ? intval(getenv('gazette_dangtuan_from')) : 0;
+    $norm = function ($s) {
+        $s = preg_replace('#^協商主題#u', '', (string)$s);
+        return preg_replace('#[\s\p{P}\p{S}]+#u', '', mb_convert_kana($s, 'as', 'UTF-8'));
+    };
+    $bigrams = function ($s) {
+        $b = [];
+        for ($i = 0, $n = mb_strlen($s); $i < $n - 1; $i++) $b[mb_substr($s, $i, 2)] = 1;
+        return $b;
+    };
+    $chapters = [];
+    foreach (glob(__DIR__ . '/gazette-agenda-data/*.json') as $f) {
+        $d = json_decode(file_get_contents($f));
+        if (($d->section ?? '') !== '黨團協商' or intval($d->comYear ?? 0) < $from_year) continue;
+        if (empty($d->meetingDate[0]) or GazettePageLocator::misnumbered($d->gazette_id)) continue;
+        $chapters[] = $d;
+    }
+    $by_date = [];
+    foreach (array_chunk(array_values(array_unique(array_map(fn($d) => $d->meetingDate[0], $chapters))), 200) as $ds) {
+        $ret = Elastic::dbQuery('/{prefix}meet/_search', 'POST', json_encode([
+            'size' => 2000, 'query' => ['bool' => ['must' => [['term' => ['meet_type.keyword' => '黨團協商']], ['terms' => ['dates' => $ds]]]]],
+            '_source' => ['meet_id', 'meet_type', 'term', 'sessionPeriod', 'committees', 'dates', 'meet_data.date', 'meet_data.meetingContent'],
+        ]));
+        foreach ($ret->hits->hits as $hit) {
+            foreach ($hit->_source->dates as $dt) $by_date[$dt][] = $hit->_source;
+        }
+    }
+    foreach ($chapters as $d) {
+        $dt = $d->meetingDate[0];
+        $sub = $bigrams($norm($d->subject ?? ''));
+        $best = null; $best_score = 0;
+        foreach ($by_date[$dt] ?? [] as $meet) {
+            $content = '';
+            foreach ($meet->meet_data ?? [] as $md) {
+                if (($md->date ?? null) == $dt) $content .= $md->meetingContent ?? '';
+            }
+            $c = $bigrams($norm($content));
+            $score = ($sub and $c) ? count(array_intersect_key($sub, $c)) / min(count($sub), count($c)) : 0;
+            if ($score > $best_score) { $best = $meet; $best_score = $score; }
+        }
+        // 當天只有一場就是那場；好幾場要協商主題夠像（2025–2026 對到的最低 0.79，第二名最高 0.21）
+        if (count($by_date[$dt] ?? []) > 1 and $best_score < 0.5) $best = null;
+        if (!$best) {
+            error_log("{$d->agenda_id} {$dt}: 黨團協商章節對不到會議");
+            continue;
+        }
+        if ($only_meet and $best->meet_id !== $only_meet) continue;
+        if ($only_term and intval($best->term ?? 0) !== $only_term) continue;
+        $best = clone $best;   // 同一天的其他章節還要用 meet_data 比對，不能動到原本的
+        unset($best->meet_data);
+        $lcidc_ids = [];
+        foreach ((array)($d->docUrls ?? []) as $u) {
+            if (preg_match('#LCIDC01_(\d+_\d+)\.doc#', $u, $m)) $lcidc_ids[] = $m[1];
+        }
+        $record = (object)['gazette_id' => $d->gazette_id, 'agenda_id' => $d->agenda_id, 'meetingDate' => (array)$d->meetingDate,
+            'page_start' => intval($d->pageStart) ?: null, 'page_end' => intval($d->pageEnd) ?: null, 'agenda_lcidc_ids' => $lcidc_ids];
+        foreach ($lcidc_ids as $lcidc_id) {
+            $targets[$lcidc_id] = $targets[$lcidc_id] ?? ['meets' => [], 'record' => $record];
+            $targets[$lcidc_id]['meets'][$best->meet_id] = $best;
+        }
+        if ($lcidc_ids) $gz_dangtuan_meets[$best->meet_id] = true;
+    }
+}
+
 // ---- 黨團協商：公報目錄大多不列黨團協商紀錄，改用 ppg 會議頁附件的紀錄 PDF（crawl-dangtuan.php 抓到 dangtuan-tikahtml/）----
 // PDF 轉的 HTML 一行一段，匯入前先用 GazetteSpeechParser::reflowPdfHtml() 重排；文件編號用 dangtuan-{PDF 檔名}
+$replaced_by_gazette = [];
 if (!getenv('meet_type') or getenv('meet_type') === '黨團協商') {
     $dangtuan = [];
     foreach (glob(__DIR__ . '/dangtuan-data/*.json') as $f) {
@@ -153,6 +225,10 @@ if (!getenv('meet_type') or getenv('meet_type') === '黨團協商') {
                 $html_path = __DIR__ . '/dangtuan-tikahtml/' . $pdf->pdf_file . '.html';
                 if (!file_exists($html_path)) continue;
                 $lcidc_id = 'dangtuan-' . preg_replace('#\.pdf$#i', '', $pdf->pdf_file);
+                if (isset($gz_dangtuan_meets[$meet->meet_id])) {   // 這場有公報版了
+                    $replaced_by_gazette[$lcidc_id] = true;
+                    continue;
+                }
                 $record = (object)['meetingDate' => [$d->date], 'pdf_url' => $pdf->pdf_url, 'page_start' => null, 'page_end' => null];
                 if (preg_match('#LCIDC01_(\d+)_#', $pdf->pdf_file, $m)) $record->gazette_id = $m[1];
                 // 同一天幾場協商常附同一份紀錄 PDF（例：2026-11-11 的 2026110995、2026110996），發言掛到每一場
@@ -166,6 +242,19 @@ if (!getenv('meet_type') or getenv('meet_type') === '黨團協商') {
     }
 }
 error_log(sprintf("%d 份公報子文件待檢查", count($targets)));
+
+// ---- 改用公報版的黨團協商：之前用附件 PDF 匯的發言刪掉（同一份 PDF 還掛在別場沒有公報版的協商就留著）----
+foreach (array_keys($replaced_by_gazette) as $lcidc_id) {
+    $state_file = "{$state_dir}/{$lcidc_id}.json";
+    if (isset($targets[$lcidc_id]) or !file_exists($state_file)) {
+        continue;
+    }
+    error_log("{$lcidc_id}: 這場黨團協商有公報版了，刪掉之前用附件 PDF 匯入的發言" . ($dry ? '（dry，不刪）' : ''));
+    if (!$dry) {
+        Elastic::dbQuery('/{prefix}speech/_delete_by_query?conflicts=proceed&refresh=true', 'POST', json_encode(['query' => ['term' => ['lcidc_id' => $lcidc_id]]]));
+        unlink($state_file);
+    }
+}
 
 // ---- 編錯號的重複冊：之前匯過的發言刪掉（同一份紀錄已經用正確編號匯了）----
 foreach (array_keys($misnumbered) as $lcidc_id) {
