@@ -1,0 +1,264 @@
+#!/usr/bin/env python3
+"""AI 修正版（asr_llm.py 的 LLM 整理層）自動跑：找出要整理的會議日，export → 每片一次 claude -p → assemble → asr_segment.py --index。
+
+挑選條件（一場會議的一天）：
+  - 30 天內（--days）
+  - 有 Full 影片的 AI 逐字稿，而且整天完成：本機 ivod-data 當天這場的 Full 影片全部有 whisperx、沒有還在錄的（沒有結束時間），
+    最後一支影片結束超過 1 小時（--grace，避免中午休息、下午還要續開時先跑了上午）
+  - 沒有公報逐字稿（LYAPI /speeches 用 會議代碼＋日期 查不到發言）
+  - 還沒有 AI 修正版：asr-llm/{會議代碼}/{日期}/{版本}/done.json 不存在，或記錄的影片清單跟現在不一樣（下午又多了一支影片 → 整天重跑）
+
+LLM 這一步用 claude -p（Claude Code 的 claude.ai 登入，算訂閱額度，不是 API 計費）：
+  system＝prompt.md、stdin＝chunk-NN.txt、不給任何工具、不存 session；一次只跑一片（主機記憶體有上限，不要平行）。
+  每片的 token 用量記在 asr-llm/usage.jsonl。一片失敗重試一次，還是失敗這天就不組裝，下次再補（已完成的片不重跑）。
+
+用法
+  .venv/bin/python run-asr-llm.py --dry-run            # 只列出會跑哪些會議日
+  .venv/bin/python run-asr-llm.py                      # 全部跑
+  .venv/bin/python run-asr-llm.py 委員會-11-6-22-13     # 只跑指定會議（仍照上面條件挑日期）
+cron：cron/3hr/asr-llm.php
+"""
+import argparse, datetime, glob, json, os, re, shutil, subprocess, sys, time, urllib.parse, urllib.request
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import asr_llm  # noqa: E402
+
+PY = sys.executable
+USAGE_LOG = os.path.join(asr_llm.OUT_DIR, "usage.jsonl")
+RUN_LOG = os.path.join(asr_llm.OUT_DIR, "run.log")          # cron 也寫這裡（固定位置）
+CHUNK_TIMEOUT = 600      # 一片最多 10 分鐘，超過就砍掉算失敗
+MAX_FAILS = 3            # 同一片累計失敗幾次就不再試（記在 fails.json，刪掉該檔可重試）
+LAST_ERR = []
+TZ = datetime.timezone(datetime.timedelta(hours=8))
+
+
+def log(*a):
+    line = " ".join([datetime.datetime.now(TZ).strftime("%m-%d %H:%M:%S")] + [str(x) for x in a])
+    print(line, flush=True)
+    with open(RUN_LOG, "a", encoding="utf-8") as f:
+        f.write(line + "\n")
+
+
+def claude_bin():
+    """cron 的 PATH 沒有 ~/.local/bin：環境變數 CLAUDE_BIN → PATH → 執行者家目錄的 ~/.local/bin/claude（絕對路徑）。"""
+    import pwd
+    home = pwd.getpwuid(os.getuid()).pw_dir
+    return os.environ.get("CLAUDE_BIN") or shutil.which("claude") or os.path.join(home, ".local", "bin", "claude")
+
+
+def parse_t(s):
+    try:
+        return datetime.datetime.fromisoformat(s) if s else None
+    except ValueError:
+        return None
+
+
+def day_ivods(since):
+    """本機 ivod-data → {(會議代碼, 日期): [Full 影片 ...]}，只取 since 之後的日期。"""
+    out = {}
+    for fn in glob.glob(os.path.join(HERE, "..", "ivod", "ivod-data", "*.json")):
+        try:
+            d = json.load(open(fn, encoding="utf-8"))
+        except Exception:
+            continue
+        if d.get("type") != "Full" or (d.get("date") or "") < since:
+            continue
+        mid = (d.get("meet") or {}).get("id") or (d.get("meet") or {}).get("會議代碼")
+        if not mid:
+            continue
+        out.setdefault((mid, d["date"]), []).append({
+            "id": d["id"], "start": parse_t(d.get("start_time")), "end": parse_t(d.get("end_time")),
+            "whisperx": bool((d.get("transcript") or {}).get("whisperx")),
+        })
+    return out
+
+
+def has_gazette(meet_id, date):
+    q = urllib.parse.urlencode({"會議代碼": meet_id, "日期": date, "limit": 1})
+    with urllib.request.urlopen(f"{asr_llm.LYAPI}/speeches?{q}", timeout=60) as r:
+        return (json.load(r).get("total") or 0) > 0
+
+
+def day_dir(meet_id, date, version):
+    return os.path.join(asr_llm.OUT_DIR, meet_id, date, version)
+
+
+def legacy_ivods(meet_id, date, version):
+    """手動跑過、已有 result.json 的：manifest 每段記的影片編號。"""
+    d = day_dir(meet_id, date, version)
+    if not os.path.exists(os.path.join(d, "result.json")):
+        return None
+    m = json.load(open(os.path.join(d, "manifest.json")))
+    return m.get("ivods") or sorted({p["ivod"] for p in m["paragraphs"] if p.get("ivod") is not None})
+
+
+def candidates(args):
+    now = datetime.datetime.now(TZ)
+    since = (now - datetime.timedelta(days=args.days)).strftime("%Y-%m-%d")
+    out, skipped = [], []
+    for (mid, date), vs in sorted(day_ivods(since).items(), key=lambda x: (x[0][1], x[0][0])):
+        if args.meets and mid not in args.meets:
+            continue
+        ids = sorted(v["id"] for v in vs)
+        done = os.path.join(day_dir(mid, date, args.version), "done.json")
+        if os.path.exists(done) and json.load(open(done)).get("ivods") == ids:
+            continue
+        if not os.path.exists(done) and legacy_ivods(mid, date, args.version) == ids:
+            # 這支程式之前（session 裡手動跑）就整理好的：補 done.json，不重跑
+            if not args.dry_run:
+                json.dump({"ivods": ids, "legacy": True}, open(done, "w", encoding="utf-8"))
+            continue
+        if not all(v["whisperx"] for v in vs):
+            skipped.append((mid, date, "AI 轉錄還沒完成"))
+            continue
+        if any(not v["end"] or not v["start"] or v["end"] <= v["start"] for v in vs):
+            skipped.append((mid, date, "影片還在錄"))
+            continue
+        last = max(v["end"] for v in vs)
+        if now - last < datetime.timedelta(minutes=args.grace):
+            skipped.append((mid, date, f"最後一支影片 {last:%H:%M} 結束，未滿 {args.grace} 分鐘"))
+            continue
+        if has_gazette(mid, date):
+            continue
+        out.append((mid, date, ids))
+    return out, skipped
+
+
+def run_chunks(d, deadline):
+    """每片一次 claude -p，一次一個。回傳 (失敗片數, 是否因時間上限停下)。
+    逐字稿是外部內容：--tools "" 不給任何工具（不能跑指令、讀寫檔），只讀 stdin、輸出文字。"""
+    prompt = os.path.join(d, "prompt.md")
+    fn_fails = os.path.join(d, "fails.json")
+    fails_n = json.load(open(fn_fails)) if os.path.exists(fn_fails) else {}
+    fails = 0
+    for chunk in sorted(glob.glob(os.path.join(d, "chunk-*.txt"))):
+        k = re.search(r"chunk-(\d+)", chunk).group(1)
+        out = os.path.join(d, f"out-{k}.json")
+        if os.path.exists(out):
+            continue
+        if fails_n.get(k, 0) >= MAX_FAILS:
+            log(f"  片 {k} 已失敗 {fails_n[k]} 次，不再試")   # 之前已通知過，不算這一輪的失敗，免得每 3 小時通知一次
+            continue
+        if time.time() > deadline:
+            return fails, True
+        for attempt in (1, 2):
+            t0 = time.time()
+            p = None
+            try:
+                p = subprocess.run([claude_bin(), "-p", "--system-prompt-file", prompt, "--tools", "",
+                                    "--output-format", "json", "--no-session-persistence", "--strict-mcp-config"],
+                                   stdin=open(chunk, encoding="utf-8"), capture_output=True, text=True,
+                                   cwd=d, timeout=CHUNK_TIMEOUT)
+                r = json.loads(p.stdout)
+                if r.get("is_error"):
+                    raise ValueError(str(r.get("result"))[:200])
+                arr = extract_json(r.get("result") or "")
+            except Exception as e:
+                LAST_ERR[:] = [f"{os.path.relpath(d, asr_llm.OUT_DIR)} 片 {k}：{str(e)[:300]} {((p.stderr or '') if p else '')[:200]}"]
+                log(f"  片 {k} 第 {attempt} 次失敗：{str(e)[:300]}")
+                fails_n[k] = fails_n.get(k, 0) + 1
+                json.dump(fails_n, open(fn_fails, "w"))
+                if fails_n[k] >= MAX_FAILS:
+                    break
+                continue
+            json.dump(arr, open(out, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+            u = r.get("usage") or {}
+            rec = {"time": datetime.datetime.now(TZ).isoformat(timespec="seconds"), "dir": os.path.relpath(d, asr_llm.OUT_DIR),
+                   "chunk": k, "sec": round(time.time() - t0), "usage": u, "cost_usd": r.get("total_cost_usd"),
+                   "model": list((r.get("modelUsage") or {}).keys())}
+            open(USAGE_LOG, "a", encoding="utf-8").write(json.dumps(rec, ensure_ascii=False) + "\n")
+            log(f"  片 {k}：{len(arr)} 段 {rec['sec']}s 輸出 {u.get('output_tokens')} tokens")
+            break
+        if not os.path.exists(out):
+            fails += 1
+    return fails, False
+
+
+def extract_json(txt):
+    txt = txt.strip()
+    m = re.search(r"```(?:json)?\s*(\[.*\])\s*```", txt, re.S)
+    if m:
+        txt = m.group(1)
+    else:
+        a, b = txt.find("["), txt.rfind("]")
+        if a >= 0 and b > a:
+            txt = txt[a:b + 1]
+    arr = json.loads(txt)
+    if not isinstance(arr, list):
+        raise ValueError("輸出不是 JSON 陣列")
+    return arr
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("meets", nargs="*", help="只跑這些會議代碼")
+    ap.add_argument("--days", type=int, default=30)
+    ap.add_argument("--grace", type=int, default=60, help="最後一支影片結束後等幾分鐘才算整天完成")
+    ap.add_argument("--version", default=asr_llm.VERSION)
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--max-minutes", type=int, default=90, help="這一輪最多跑多久（到了就不開新的片，下一輪接著做）")
+    args = ap.parse_args()
+
+    todo, skipped = candidates(args)
+    for mid, date, why in skipped:
+        log(f"略過 {mid} {date}：{why}")
+    def state(m, d):
+        dd = day_dir(m, d, args.version)
+        if not os.path.exists(os.path.join(dd, "manifest.json")):
+            return "還沒 export"
+        return f"{len(glob.glob(os.path.join(dd, 'out-*.json')))}/{len(glob.glob(os.path.join(dd, 'chunk-*.txt')))} 片已完成"
+    log(f"要整理 {len(todo)} 個會議日" + "".join(f"\n  {m} {d}（{state(m, d)}）" for m, d, _ in todo))
+    if args.dry_run or not todo:
+        return 0
+
+    deadline = time.time() + args.max_minutes * 60
+    failed, index, stopped = [], [], False
+    for mid, date, ids in todo:
+        if time.time() > deadline:
+            stopped = True
+            break
+        d = day_dir(mid, date, args.version)
+        done = os.path.join(d, "done.json")
+        prev = json.load(open(done)) if os.path.exists(done) else None
+        man = os.path.join(d, "manifest.json")
+        # 影片清單變了（或從沒 export 過）：清掉舊的片和輸出重新 export
+        if prev or not os.path.exists(man) or json.load(open(man)).get("ivods") not in (None, ids):
+            for f in glob.glob(os.path.join(d, "*")):
+                os.remove(f)
+        if not os.path.exists(man):
+            log(f"{mid} {date}：export")
+            asr_llm.export(mid, date, args.version)
+            m = json.load(open(man))
+            m["ivods"] = ids
+            json.dump(m, open(man, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+        log(f"{mid} {date}：LLM {len(glob.glob(os.path.join(d, 'chunk-*.txt')))} 片")
+        nfail, stopped = run_chunks(d, deadline)
+        if stopped:
+            break
+        if nfail:
+            failed.append((mid, date))
+            continue
+        asr_llm.assemble(mid, date, args.version)
+        json.dump({"ivods": ids, "time": datetime.datetime.now(TZ).isoformat(timespec="seconds")},
+                  open(done, "w", encoding="utf-8"))
+        if mid not in index:
+            index.append(mid)
+
+    if index:
+        log("寫進 meet_ai_transcript：" + " ".join(index))
+        subprocess.run([PY, os.path.join(HERE, "asr_segment.py"), *index, "--versions", args.version, "--index"],
+                       check=True, cwd=HERE)
+    if stopped:
+        log(f"到了這一輪的時間上限 {args.max_minutes} 分鐘，剩下的下一輪接著做")
+    if failed:
+        # 非 0 結束 → run.php 記進 logs-cron → cron/5min/post-error-to-slack.php 把最後 10 行 stdout 發到 Slack
+        log("AI 修正版有失敗（下一輪再補；同一片失敗 3 次就不再試）：" + " ".join(f"{m} {d}" for m, d in failed))
+        if LAST_ERR:
+            log("最後一個錯誤：" + LAST_ERR[0] + "（如果是登入過期，在主機上用 srwang 執行 claude 重新登入）")
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
