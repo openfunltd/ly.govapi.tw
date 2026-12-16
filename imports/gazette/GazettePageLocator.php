@@ -74,6 +74,22 @@ class GazettePageLocator
         return self::$cache[$gazette_id] = ['text' => $text, 'pages' => $pages, 'subs' => $subs];
     }
 
+    /**
+     * 算頁次用到的輸入（整冊文字、章節清單）的指紋：import-speech 存在狀態檔，章節清單或整冊文字晚到時重匯
+     */
+    public static function fingerprint($gazette_id)
+    {
+        $txt = __DIR__ . "/gazette-txt/{$gazette_id}.txt";
+        $data_file = __DIR__ . "/gazette-data/{$gazette_id}.json";
+        $subs = [];
+        if (file_exists($data_file)) {
+            foreach (json_decode(file_get_contents($data_file))->sub_documents ?? [] as $s) {
+                $subs[] = [$s->pdf_url ?? null, $s->page_start ?? null];
+            }
+        }
+        return md5(json_encode([file_exists($txt) ? filesize($txt) : null, $subs]));
+    }
+
     protected static function pageAt(array $pages, $pos)
     {
         $lo = 0;

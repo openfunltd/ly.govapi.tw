@@ -471,15 +471,27 @@ foreach ($targets as $lcidc_id => $target) {
     $align_fp = GazetteSpeechTime::fingerprint($align);
     $meet_ids = array_keys($target['meets']);
     sort($meet_ids);
+    // 頁次的輸入（整冊文字 gazette-txt、章節清單 gazette-data 的 sub_documents）：常比 doc 晚到，到了要重算頁次
+    $page_gid = str_starts_with($lcidc_id, 'dangtuan-') ? null : explode('_', $lcidc_id)[0];
+    $page_fp = $page_gid ? GazettePageLocator::fingerprint($page_gid) : null;
     if (!$force and file_exists($state_file)) {
         $state = json_decode(file_get_contents($state_file), true);
+        // 舊狀態檔沒有 pages 指紋：整冊文字、章節清單比狀態檔新才算變過（避免全部重匯）
+        if (array_key_exists('pages', $state)) {
+            $pages_ok = $state['pages'] === $page_fp;
+        } else {
+            $pages_ok = true;
+            foreach ($page_gid ? [__DIR__ . "/gazette-txt/{$page_gid}.txt", __DIR__ . "/gazette-data/{$page_gid}.json"] : [] as $f) {
+                if (file_exists($f) and filemtime($f) > filemtime($state_file)) $pages_ok = false;
+            }
+        }
         // 第 7 版先只重做 2026 年（民國 115）以後的公報：使用者要邊檢查邊改（2026-12-10）；確定後設 upgrade_all=1 或拿掉這段全部重做
         $ver_ok = (($state['version'] ?? 0) === GazetteSpeechParser::VERSION)
             || (!getenv('upgrade_all') and ($state['version'] ?? 0) === 6 and (
                 (preg_match('#^(\d{3})\d{4}_#', $lcidc_id, $ym) and intval($ym[1]) < 115)
                 or (preg_match('#^dangtuan-(\d{4})#', $lcidc_id, $ym) and intval($ym[1]) < 2026)));   // 用 ||：「=」比 or 先算
         if (($state['md5'] ?? '') === $md5 and $ver_ok
-            and ($state['meets'] ?? []) === $meet_ids and ($state['align'] ?? '') === $align_fp) {
+            and ($state['meets'] ?? []) === $meet_ids and ($state['align'] ?? '') === $align_fp and $pages_ok) {
             $skipped ++;
             continue;
         }
@@ -637,7 +649,7 @@ foreach ($targets as $lcidc_id => $target) {
             if (file_exists($state_file)) unlink($state_file);
             continue;
         }
-        file_put_contents($state_file, json_encode(['md5' => $md5, 'version' => GazetteSpeechParser::VERSION, 'meets' => $meet_ids, 'align' => $align_fp, 'blocks' => count($docs), 'imported_at' => $now,
+        file_put_contents($state_file, json_encode(['md5' => $md5, 'version' => GazetteSpeechParser::VERSION, 'meets' => $meet_ids, 'align' => $align_fp, 'pages' => $page_fp, 'blocks' => count($docs), 'imported_at' => $now,
             'date' => $info['date'], 'header' => $info['header']], JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE));
     }
     $docs_total += count($docs);
