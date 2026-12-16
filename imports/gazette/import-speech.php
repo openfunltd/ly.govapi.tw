@@ -178,6 +178,18 @@ if (!getenv('meet_type') or getenv('meet_type') === '黨團協商') {
         }
         // 當天只有一場就是那場；好幾場要協商主題夠像（2025–2026 對到的最低 0.79，第二名最高 0.21）
         if (count($by_date[$dt] ?? []) > 1 and $best_score < 0.5) $best = null;
+        // 會議資料的協商內容只寫「議案協商」這種泛稱時主題比不出來（分數 0）：當天只有一場這種泛稱的會議就是它。
+        // 公報目錄類別「黨團協商」底下混了別的東西（書面質詢、懲戒法院判決書），這些不算
+        if (!$best and !preg_match('#書面質詢|判決書|索引|勘誤#u', $d->subject ?? '')) {
+            $generic = array_values(array_filter($by_date[$dt] ?? [], function ($meet) use ($dt) {
+                $content = '';
+                foreach ($meet->meet_data ?? [] as $md) {
+                    if (($md->date ?? null) == $dt) $content .= $md->meetingContent ?? '';
+                }
+                return (bool)preg_match('#^\s*(議案|黨團)?(協商|研商)\s*$#u', $content);
+            }));
+            if (count($generic) === 1) $best = $generic[0];
+        }
         if (!$best) {
             error_log("{$d->agenda_id} {$dt}: 黨團協商章節對不到會議");
             continue;
