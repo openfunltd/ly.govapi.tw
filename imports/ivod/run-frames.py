@@ -3,12 +3,15 @@
 ivod-wav.php 在環境變數 IVOD_VIDEO_DIR（不公開的固定目錄，例 imports/ivod/video-cache；不要放 lydata/，那裡會直接公開；
 也不要放 /tmp，開機和過期會被清掉）有設時，轉完 wav 會把 Full 影片另存成 {IVOD_VIDEO_DIR}/{id}.mp4；
 這支程式接手：
-  - 一次只跑一支（ffmpeg -threads 2、nice），由舊到新
+  - 一次只跑一支（ffmpeg -threads 2、nice），由新到舊（每天的新影片優先於長期回補）
   - 結果寫到 IVOD_FRAMES_DIR（預設 imports/ivod/frames）/{id}/（result.json＋頭像、投影片、表決等小圖），成功就刪 mp4；
     中斷或失敗留下的半套結果會清掉，ivod-wav 寫到一半的 .tmp.mp4 超過 2 小時沒動也清掉
   - 會議名稱有「公聽會」的（ivod-data/{id}.json）單人鏡頭的臉也收（外部專家不會出現在質詢的左右分割畫面）
-  - 分析成功就跑 publish-frames.py 發布給 lymeet 用的成品（目前是投影片的 slides.json＋縮圖，放 lydata/ivod-frames/{id}/）；
+  - 分析成功就跑 publish-frames.py 發布給 lymeet 用的成品（目前是投影片的 slides.json＋縮圖，放 lydata/ivod-frames/{id}/），
+    並在 faces/ 放空的 index.html 讓目錄列表看不到人臉檔名；
     發布失敗只印錯誤、不算分析失敗，下一輪看到已經分析過但還沒發布的會補
+  - 全站降速旗標（/srv/config/slowdown，見 openfun-infra docs/slowdown-flag.md）亮著時，每支影片分析前停下來等；
+    等到這一輪的時間用完還沒解除就結束，下一輪再看。同一支影片分析到一半不停
   - 失敗記在 frames/{id}.fail，同一支失敗 3 次就放棄並刪 mp4，免得影片一直堆著佔空間
   - 每輪最多 --max-minutes 分鐘（run.php 對 5min 的作業超過 1 小時會砍掉），剩下的下一輪接著跑；
     一支影片也有逾時（影片長度的一半＋10 分鐘，最多 45 分鐘）
@@ -18,6 +21,12 @@ ivod-wav.php 在環境變數 IVOD_VIDEO_DIR（不公開的固定目錄，例 imp
 python 要用裝了 opencv、numpy（可選 mediapipe）的環境，ivod_frames.py 用同一個 python 跑。
 """
 import argparse, glob, json, os, shutil, signal, subprocess, sys, time
+
+sys.path.insert(0, '/srv/config/slowdown-lib')
+try:
+    import slowdown
+except ImportError:          # 不在 4090 上（沒有降速旗標）就不等
+    slowdown = None
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 MAX_FAIL = 3
@@ -62,7 +71,9 @@ def main():
     lydata = os.environ.get('LYDATA_DIR') or '/srv/data-20t-1/seagate-4t/lydata'
     for rj in sorted(glob.glob(os.path.join(out_root, '*', 'result.json'))):
         vid = os.path.basename(os.path.dirname(rj))
-        if not os.path.exists(os.path.join(lydata, 'ivod-frames', vid, 'slides.json')) and not a.dry:
+        faces = os.path.join(out_root, vid, 'faces')
+        if (not os.path.exists(os.path.join(lydata, 'ivod-frames', vid, 'slides.json'))
+                or (os.path.isdir(faces) and not os.path.exists(os.path.join(faces, 'index.html')))) and not a.dry:
             print(f'{vid}: 補發布')
             publish(vid)
     # .tmp.mp4 是 ivod-wav 還在寫的檔；超過 2 小時沒動就是中斷留下的殘檔
@@ -71,7 +82,9 @@ def main():
             print(f'清掉殘檔 {os.path.basename(p)}')
             if not a.dry:
                 os.remove(p)
-    videos = sorted((p for p in glob.glob(os.path.join(vdir, '*.mp4')) if not p.endswith('.tmp.mp4')), key=os.path.getmtime)
+    # 由新到舊（IVOD 編號大的先）：每天的新影片排在長期回補的舊影片前面
+    videos = sorted((p for p in glob.glob(os.path.join(vdir, '*.mp4')) if not p.endswith('.tmp.mp4')),
+                    key=lambda p: int(os.path.basename(p)[:-4]) if os.path.basename(p)[:-4].isdigit() else 0, reverse=True)
     start = time.time()
     for path in videos:
         vid = os.path.basename(path)[:-4]
@@ -88,6 +101,14 @@ def main():
         if used > 0 and used + need > a.max_minutes * 60:
             print(f'這一輪時間不夠，{vid} 留到下一輪')
             break
+        if slowdown and slowdown.active() and not a.dry:
+            print(f'[slowdown] {time.strftime("%F %T")} 全站降速中，{vid} 等解除', file=sys.stderr, flush=True)
+            while slowdown.active() and time.time() - start + need < a.max_minutes * 60:
+                time.sleep(5)
+            if slowdown.active():
+                print(f'[slowdown] 這一輪時間用完還在降速，{vid} 留到下一輪', file=sys.stderr)
+                break
+            print(f'[slowdown] {time.strftime("%F %T")} 降速解除，繼續', file=sys.stderr, flush=True)
         hearing = '公聽會' in meeting_name(vid)
         print(f'{vid}: {secs / 60:.0f} 分鐘' + ('（公聽會，單人鏡頭也抓臉）' if hearing else ''), flush=True)
         if a.dry:

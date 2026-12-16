@@ -5,17 +5,36 @@
   - 存到 IVOD_VIDEO_DIR（預設 imports/ivod/video-cache）/{id}.mp4；分段先放 {id}.parts/，接好才改名，失敗就清掉
   - video-cache 裡待分析的影片超過 --max-gb（預設 8）就等分析消化；系統碟剩不到 50GB 就停
   - 已分析過（frames/{id}/result.json）、已經在 video-cache、失敗 3 次的跳過
+  - 全站降速旗標（/srv/config/slowdown，見 openfun-infra docs/slowdown-flag.md）亮著時，每支影片下載前停下來等；
+    同一支影片下載到一半不停（TS 連線開著太久會逾時）
+
+長期回補（--continue，cron/5min/ivod-backfill.php）：由新往舊補到 --until，每輪最多 --max-minutes 分鐘，
+  - 待補清單從 ivod-data 建一次存 backfill-video-queue.json，一天重建一次（ivod-data 十萬個檔，不每輪掃）
+  - 已分析／已下載／失敗 3 次的跳過，所以中斷了下一輪會從沒補到的接著補，不另記進度
+  - video-cache 待分析超過 --max-gb、全站降速中：這一輪直接結束，下一輪再看（不在 cron 裡空等）
+  - 下載失敗（IVOD 回錯誤或逾時）就停這一輪並退避：10 分鐘、30 分鐘、1.5 小時…最多 6 小時，成功一支就歸零
+    （狀態存 backfill-video-state.json）
+  - 每天新影片的 ivod-wav／ivod-frames 優先：run-frames.py 由新到舊分析，新影片會排在回補的前面
 
 用法：python backfill-video.py --date 2026-12-16      # 某一天的 Full 影片
       python backfill-video.py 17905 17906            # 指定影片
+      python backfill-video.py --continue --until 2020-01-01 --max-minutes 50
 """
 import argparse, glob, json, os, re, shutil, subprocess, sys, time, urllib.request
+
+sys.path.insert(0, '/srv/config/slowdown-lib')
+try:
+    import slowdown
+except ImportError:          # 不在 4090 上（沒有降速旗標）就不等
+    slowdown = None
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 VDIR = os.environ.get('IVOD_VIDEO_DIR') or os.path.join(HERE, 'video-cache')
 FDIR = os.environ.get('IVOD_FRAMES_DIR') or os.path.join(HERE, 'frames')
 UA = {'User-Agent': 'Mozilla/5.0'}
 MIN_FREE = 50e9
+QUEUE = os.path.join(HERE, 'backfill-video-queue.json')
+STATE = os.path.join(HERE, 'backfill-video-state.json')
 
 
 def get(url, tries=5):
@@ -73,12 +92,49 @@ def download(vid):
             os.remove(tmp)
 
 
+def queue(until):
+    """長期回補的待補清單：until（含）以後、今天以前的 Full 影片，新的先"""
+    if os.path.exists(QUEUE) and time.time() - os.path.getmtime(QUEUE) < 86400:
+        q = json.load(open(QUEUE, encoding='utf-8'))
+        if q.get('until') == until:
+            return q['ids']
+    today = time.strftime('%F')
+    rows = []
+    for f in glob.glob(os.path.join(HERE, 'ivod-data', '*.json')):
+        try:
+            d = json.load(open(f, encoding='utf-8'))
+        except ValueError:
+            continue
+        if d.get('type') == 'Full' and until <= (d.get('date') or '') < today:
+            rows.append((d['date'], int(d['id'])))
+    ids = [str(i) for _, i in sorted(rows, reverse=True)]
+    with open(QUEUE + '.tmp', 'w', encoding='utf-8') as fh:
+        json.dump({'until': until, 'built': time.strftime('%F %T'), 'ids': ids}, fh)
+    os.rename(QUEUE + '.tmp', QUEUE)
+    return ids
+
+
+def state(**kw):
+    st = json.load(open(STATE)) if os.path.exists(STATE) else {'errors': 0, 'backoff_until': 0}
+    if kw:
+        st.update(kw)
+        with open(STATE + '.tmp', 'w') as fh:
+            json.dump(st, fh)
+        os.rename(STATE + '.tmp', STATE)
+    return st
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('ids', nargs='*')
     ap.add_argument('--date')
     ap.add_argument('--max-gb', type=float, default=8)
+    ap.add_argument('--continue', dest='cont', action='store_true', help='長期回補（cron 用）')
+    ap.add_argument('--until', default='2020-01-01')
+    ap.add_argument('--max-minutes', type=float, default=50)
     a = ap.parse_args()
+    if a.cont:
+        return run_continue(a)
     ids = list(a.ids)
     if a.date:
         for f in glob.glob(os.path.join(HERE, 'ivod-data', '*.json')):
@@ -101,6 +157,8 @@ def main():
             continue
         while cache_gb() > a.max_gb:
             time.sleep(60)
+        if slowdown:
+            slowdown.wait()
         if shutil.disk_usage(VDIR).free < MIN_FREE:
             print(f'系統碟剩不到 {MIN_FREE / 1e9:.0f}GB，停止', file=sys.stderr)
             return 1
@@ -112,6 +170,45 @@ def main():
             continue
         size = os.path.getsize(os.path.join(VDIR, f'{vid}.mp4')) / 1e9
         print(f'{vid}: {n} 段、{size:.2f} GB、{(time.time() - t0) / 60:.1f} 分鐘', flush=True)
+
+
+def run_continue(a):
+    st = state()
+    if time.time() < st['backoff_until']:
+        return 0
+    start = time.time()
+    done = 0
+    for vid in queue(a.until):
+        if os.path.exists(os.path.join(FDIR, vid, 'result.json')) or os.path.exists(os.path.join(VDIR, f'{vid}.mp4')):
+            continue
+        fail = os.path.join(FDIR, f'{vid}.fail')
+        if os.path.exists(fail) and int(open(fail).read() or 0) >= 3:
+            continue
+        # 檢查點（每支影片下載前）：時間、暫存空間、全站降速、系統碟
+        if time.time() - start > a.max_minutes * 60 or cache_gb() > a.max_gb:
+            break
+        if slowdown and slowdown.active():
+            print('[slowdown] 全站降速中，這一輪不下載', file=sys.stderr)
+            break
+        if shutil.disk_usage(VDIR).free < MIN_FREE:
+            print(f'系統碟剩不到 {MIN_FREE / 1e9:.0f}GB，停止', file=sys.stderr)
+            return 1
+        os.makedirs(VDIR, exist_ok=True)
+        t0 = time.time()
+        try:
+            n = download(vid)
+        except Exception as e:
+            errors = st['errors'] + 1
+            wait = min(21600, 600 * 3 ** (errors - 1))
+            st = state(errors=errors, backoff_until=time.time() + wait)
+            print(f'{vid}: 下載失敗（第 {errors} 次連續失敗）{e}；{wait // 60} 分鐘後再試', file=sys.stderr, flush=True)
+            return 0
+        if st['errors']:
+            st = state(errors=0, backoff_until=0)
+        size = os.path.getsize(os.path.join(VDIR, f'{vid}.mp4')) / 1e9
+        print(f'{vid}: {n} 段、{size:.2f} GB、{(time.time() - t0) / 60:.1f} 分鐘', flush=True)
+        done += 1
+    return 0
 
 
 if __name__ == '__main__':

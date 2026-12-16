@@ -6,7 +6,9 @@ imports/ivod/frames 目前就連到 {LYDATA}/ivod-frames（使用者要直接從
                                  "thumb": ".../ivod-frames/17910/slides/03264.thumb.jpg", "width": 1280, "height": 720}, ...]}
 縮圖寬 THUMB_W（逐字稿裡只放縮圖，點開才載原圖），跟公報附圖的縮圖一樣放在原圖旁邊。
 from／to 是 Full 影片的秒數（跟逐字稿的秒數同一個基準）。
-「訊號測試中」的彩條畫面不發布。頭像、表決等還沒決定怎麼命名和顯示，先不發布。
+「訊號測試中」的彩條畫面不發布。
+faces/ 放一個空的 index.html，lydata 的目錄列表（Apache autoindex）就不會列出人臉檔名，爬蟲平常爬不到；
+這只是不列出、不是不公開，所以公開的 json／html 都不要引用 faces/ 底下的路徑。頭像、表決等還沒決定怎麼命名和顯示，先不發布。
 
 用法：python publish-frames.py 17910 [17911 ...]
 """
@@ -33,6 +35,9 @@ def publish(vid):
     src = os.path.join(FDIR, str(vid))
     r = json.load(open(os.path.join(src, 'result.json'), encoding='utf-8'))
     dst = os.path.join(LYDATA, 'ivod-frames', str(vid))
+    faces = os.path.join(src, 'faces')
+    if os.path.isdir(faces) and not os.path.exists(os.path.join(faces, 'index.html')):
+        open(os.path.join(faces, 'index.html'), 'w').close()
     os.makedirs(os.path.join(dst, 'slides'), exist_ok=True)
     out, skipped = [], 0
     for s in r['slides']:

@@ -75,3 +75,5 @@ imports/segment/.venv
 imports/segment/asr-section
 imports/segment/asr-llm
 imports/gazette/gazette-reader
+imports/ivod/backfill-video-queue.json
+imports/ivod/backfill-video-state.json
