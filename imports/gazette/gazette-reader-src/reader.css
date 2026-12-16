@@ -1,0 +1,41 @@
+/* 公報閱讀器：pdftohtml 轉出的頁面外框與頁首列（reader.js 產生） */
+html, body { margin: 0; padding: 0; background: #e8e6e1; }
+body { font-family: -apple-system, "PingFang TC", "Microsoft JhengHei", "Noto Sans TC", sans-serif; }
+body > div[id$="-div"] { margin: 16px auto; background: #fff; box-shadow: 0 1px 6px rgba(0, 0, 0, .18); transform-origin: top left; }
+.gr-stage > div[id$="-div"] { margin: 0; transform-origin: top left; }
+.gr-stage { margin: 12px auto 40px; overflow: hidden; background: #fff; box-shadow: 0 1px 6px rgba(0, 0, 0, .18); }
+
+.gr-bar { position: sticky; top: 0; z-index: 10; background: #1f1b3a; color: #fff; font-size: 14px; line-height: 1.4; box-shadow: 0 1px 4px rgba(0, 0, 0, .25); }
+.gr-bar a { color: #fff; }
+.gr-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; max-width: 1100px; margin: 0 auto; padding: 8px 12px; }
+.gr-row + .gr-row { padding-top: 0; }
+.gr-title { font-weight: 700; text-decoration: none; }
+.gr-chap { flex: 1 1 260px; min-width: 0; color: #d9d5f2; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.gr-nav { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.gr-btn { display: inline-flex; align-items: center; min-height: 32px; padding: 0 10px; border: 1px solid rgba(255, 255, 255, .35); border-radius: 6px; background: transparent; color: #fff; font: inherit; text-decoration: none; cursor: pointer; white-space: nowrap; }
+.gr-btn:hover { background: rgba(255, 255, 255, .12); }
+.gr-btn[aria-disabled="true"] { opacity: .35; pointer-events: none; }
+.gr-page { display: inline-flex; align-items: center; gap: 4px; }
+.gr-page input { width: 4.5em; min-height: 30px; padding: 0 6px; border: 1px solid rgba(255, 255, 255, .35); border-radius: 6px; background: #fff; color: #222; font: inherit; }
+.gr-muted { color: #b9b4d8; }
+.gr-links { margin-left: auto; display: flex; flex-wrap: wrap; gap: 6px; }
+
+.gr-panel { max-width: 1100px; margin: 0 auto; padding: 0 12px 10px; }
+.gr-panel[hidden] { display: none; }
+.gr-panel ol, .gr-panel ul { margin: 0; padding-left: 1.4em; max-height: 50vh; overflow: auto; }
+.gr-panel li { margin: 4px 0; }
+.gr-panel li.on > a { font-weight: 700; text-decoration: underline; }
+.gr-panel .gr-pp { color: #b9b4d8; font-variant-numeric: tabular-nums; margin-left: 6px; }
+
+@media (max-width: 640px) {
+  .gr-row { padding: 6px 8px; gap: 6px 8px; }
+  .gr-links { margin-left: 0; }
+  .gr-chap { flex-basis: 100%; }
+  .gr-bar { position: static; }
+  .gr-row .gr-muted { display: none; }
+  .gr-btn { min-height: 36px; padding: 0 8px; }
+}
+@media print {
+  .gr-bar { display: none; }
+  .gr-stage { margin: 0; }
+}

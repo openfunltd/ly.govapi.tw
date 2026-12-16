@@ -61,7 +61,9 @@ $obj = Elastic::dbQuery("/{prefix}gazette_agenda/_search", 'GET', json_encode($c
 foreach ($handle_gazette($obj->hits->hits) as $gazette) {
     error_log($gazette->gazette_id);
     $gazette_pdffile = __DIR__ . "/gazette-pdf/{$gazette->gazette_id}.pdf";
+    $new_pdf = false;
     if (!file_exists($gazette_pdffile) or filesize($gazette_pdffile) < 1000) {
+        $new_pdf = true;
         system(sprintf("curl --user-agent %s -4 -o %s %s",
             escapeshellarg('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/58.0.3029.110 Safari/537.3'),
             escapeshellarg(__DIR__ . "/tmp.pdf"),
@@ -87,6 +89,13 @@ foreach ($handle_gazette($obj->hits->hits) as $gazette) {
         }
         copy(__DIR__ . "/tmp.txt", $gazette_txtfile);
         unlink(__DIR__ . "/tmp.txt");
+    }
+    // 公報閱讀器：新下載的公報轉成一頁一個靜態 HTML（gazette-reader/，舊公報另外手動補轉）
+    if ($new_pdf) {
+        system(sprintf('php %s %s', escapeshellarg(__DIR__ . '/build-gazette-reader.php'), escapeshellarg($gazette->gazette_id)), $ret);
+        if ($ret) {
+            error_log("公報閱讀器轉檔失敗: {$gazette->gazette_id}");
+        }
     }
     /*try {
         $gazette_pages = GazetteParser::splitPages(file_get_contents($gazette_txtfile), $gazette->gazette_id);
