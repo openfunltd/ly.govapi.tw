@@ -118,6 +118,24 @@ class GazettePageLocator
         return $hit ? [$hit['file'], $printed - $hit['start'] + 1] : [null, null];
     }
 
+    /**
+     * 公報編號跟這冊封面印的「第 N 卷第 M 期」對不上：開放資料編錯號的重複冊（例 1120752 其實是第 112 卷第 52 期 = 1125201，
+     * 開放資料寫成 112 卷 7 期 52 冊），同一份紀錄會用兩個編號各匯一次。沒有整冊文字或封面找不到卷期時當作沒問題
+     */
+    public static function misnumbered($gazette_id)
+    {
+        static $memo = [];
+        if (!array_key_exists($gazette_id, $memo)) {
+            $memo[$gazette_id] = false;
+            $file = __DIR__ . "/gazette-txt/{$gazette_id}.txt";
+            if (preg_match('#^(\d{3})(\d{2,3})\d{2}$#', (string)$gazette_id, $id) and file_exists($file)
+                and preg_match('#第\s*(\d+)\s*卷\s*第\s*(\d+)\s*期#u', (string)file_get_contents($file, false, null, 0, 3000), $m)) {
+                $memo[$gazette_id] = [intval($m[1]), intval($m[2])] !== [intval($id[1]), intval($id[2])];
+            }
+        }
+        return $memo[$gazette_id];
+    }
+
     /** 沒有章節清單時：印刷頁碼 → 整冊 PDF 檔名與 PDF 頁次（整冊文字就是整冊 PDF 轉的，頁次一致） */
     public static function wholePage(array $pages, $gazette_id, $printed)
     {

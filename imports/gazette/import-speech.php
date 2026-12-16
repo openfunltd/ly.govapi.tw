@@ -103,6 +103,7 @@ if ($only_meet) $must[] = ['term' => ['meet_id.keyword' => $only_meet]];
 if ($only_term) $must[] = ['term' => ['term' => $only_term]];
 if (getenv('meet_type')) $must[] = ['term' => ['meet_type.keyword' => getenv('meet_type')]];
 $targets = [];
+$misnumbered = [];   // 編錯號的重複冊（GazettePageLocator::misnumbered）：不匯，之前匯過的刪掉
 $ret = Elastic::dbQuery('/{prefix}meet/_search?scroll=5m', 'POST', json_encode([
     'size' => 500, 'query' => ['bool' => ['must' => $must]], 'sort' => [['meet_id.keyword' => 'desc']],
     '_source' => ['meet_id', 'meet_type', 'term', 'sessionPeriod', 'committees', 'dates',
@@ -114,6 +115,10 @@ while (count($ret->hits->hits)) {
         $meet = $hit->_source;
         foreach ($meet->{'公報發言紀錄'} ?? [] as $record) {
             foreach ($record->agenda_lcidc_ids ?? [] as $lcidc_id) {
+                if (GazettePageLocator::misnumbered(explode('_', $lcidc_id)[0])) {
+                    $misnumbered[$lcidc_id] = true;
+                    continue;
+                }
                 if (!isset($targets[$lcidc_id])) {
                     $targets[$lcidc_id] = ['meets' => [], 'record' => $record];
                 }
@@ -161,6 +166,19 @@ if (!getenv('meet_type') or getenv('meet_type') === '黨團協商') {
     }
 }
 error_log(sprintf("%d 份公報子文件待檢查", count($targets)));
+
+// ---- 編錯號的重複冊：之前匯過的發言刪掉（同一份紀錄已經用正確編號匯了）----
+foreach (array_keys($misnumbered) as $lcidc_id) {
+    $state_file = "{$state_dir}/{$lcidc_id}.json";
+    if (!file_exists($state_file)) {
+        continue;
+    }
+    error_log("{$lcidc_id}: 公報編號跟封面卷期對不上（開放資料編錯號的重複冊），刪掉之前匯入的發言" . ($dry ? '（dry，不刪）' : ''));
+    if (!$dry) {
+        Elastic::dbQuery('/{prefix}speech/_delete_by_query?conflicts=proceed&refresh=true', 'POST', json_encode(['query' => ['term' => ['lcidc_id' => $lcidc_id]]]));
+        unlink($state_file);
+    }
+}
 
 // ---- 每場會議的 Clip／Full（時間錨點用）----
 $ivod_cache = [];
