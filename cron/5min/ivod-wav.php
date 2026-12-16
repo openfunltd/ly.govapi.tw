@@ -34,11 +34,12 @@ function m3u8_resolve($base_url, $ref) {
     if ($ref[0] === '/') { $p = parse_url($base_url); return "{$p['scheme']}://{$p['host']}" . (isset($p['port']) ? ":{$p['port']}" : '') . $ref; }
     return preg_replace('#/[^/]*$#', '/', $base_url) . $ref;
 }
-// 先試 300K，拿不到再試 1M；每個畫質失敗在哪一步都記進例外訊息（wav/{id}.wav.failed），
+// Clip 先試 300K、拿不到再試 1M；Full 先試 1M（720p，保留下來給畫面分析抓人臉、投影片、表決畫面，見 keep_video），拿不到再試 300K。
+// 每個畫質失敗在哪一步都記進例外訊息（wav/{id}.wav.failed），
 // 才分得出是播放頁沒有 readyPlayer、playlist 還是 404（CDN 還沒生好）、還是媒體清單沒有分段
 function get_m3u8($video_id, $type) {
     $reasons = [];
-    foreach (['300K', '1M'] as $quality) {
+    foreach ($type === 'Full' ? ['1M', '300K'] : ['300K', '1M'] as $quality) {
         $url = sprintf("https://ivod.ly.gov.tw/Play/%s/%s/%d", $type, $quality, $video_id);
         $curl = curl_init($url);
         curl_setopt_array($curl, [
@@ -169,6 +170,36 @@ function download_ts_parallel($m3u8_url, $ts_list, $cache_dir, $proxy_urls) {
 }
 
 // 下載 IVOD 並轉成 WAV
+// Full 影片保留成 mp4（-c copy 只換封裝、不重新編碼），給畫面分析（imports/ivod/ivod_frames.py）用，分析完由它刪掉。
+// 要設 IVOD_VIDEO_DIR 才保留；待分析的影片超過 IVOD_VIDEO_MAX_GB（預設 100）就先不留，免得分析停擺時塞滿硬碟。
+// 保留失敗只記 log，不影響 wav（ASR 照常）
+function keep_video($video_id, $mylist) {
+    $dir = getenv('IVOD_VIDEO_DIR');
+    if (!$dir) return;
+    try {
+        if (!is_dir($dir)) mkdir($dir, 0777, true);
+        $used = 0;
+        foreach (glob("{$dir}/*.mp4") as $f) $used += filesize($f);
+        $max = floatval(getenv('IVOD_VIDEO_MAX_GB') ?: 100) * 1e9;
+        if ($used > $max) {
+            error_log("Full {$video_id}: 待分析影片已有 " . round($used / 1e9, 1) . " GB，這支不保留影片");
+            return;
+        }
+        $mp4 = "{$dir}/{$video_id}.mp4";
+        $cmd = sprintf('nice timeout -k 15 1800 ffmpeg -nostdin -loglevel error -y -f concat -safe 0 -i %s -c copy -movflags +faststart %s 2>&1',
+            escapeshellarg($mylist), escapeshellarg("{$mp4}.tmp.mp4"));
+        exec($cmd, $output, $ret);
+        if ($ret !== 0) {
+            @unlink("{$mp4}.tmp.mp4");
+            error_log("Full {$video_id}: 保留影片失敗 (exit {$ret}): " . implode(' ', array_slice($output, -3)));
+            return;
+        }
+        rename("{$mp4}.tmp.mp4", $mp4);
+    } catch (Throwable $e) {
+        error_log("Full {$video_id}: 保留影片失敗: " . $e->getMessage());
+    }
+}
+
 function download_ivod_to_wav($video_id, $type, $wav_path, $proxy_urls) {
     global $ivod_dir;
     $cache_dir = $ivod_dir . '/wav-cache/' . $video_id;
@@ -205,6 +236,9 @@ function download_ivod_to_wav($video_id, $type, $wav_path, $proxy_urls) {
             throw new Exception("ffmpeg failed (exit {$ret}): " . implode(' ', array_slice($output, -3)));
         }
         rename($wav_tmp, $wav_path);
+        if ($type === 'Full') {
+            keep_video($video_id, $mylist);
+        }
     } finally {
         // 清理 cache
         foreach (glob($cache_dir . '/*') as $f) @unlink($f);
@@ -245,7 +279,8 @@ if (getenv('only_ids')) {
     foreach (explode(',', getenv('only_ids')) as $v) {
         $v = intval(trim($v));
         if (!$v) continue;
-        $wav_path = $ivod_dir . "/wav/{$v}.wav";
+        // wav_dir：wav 寫到別的目錄（測試用，不會被 ASR 撿去跑）
+        $wav_path = (getenv('wav_dir') ?: $ivod_dir . '/wav') . "/{$v}.wav";
         if (file_exists($wav_path)) { error_log("{$v}: wav 已存在，略過"); continue; }
         $html = $ivod_dir . "/html/{$v}.html";
         if (!file_exists($html)) { error_log("{$v}: html 不存在，略過"); continue; }
