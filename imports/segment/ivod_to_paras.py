@@ -240,6 +240,43 @@ def apply_llm(paras, ov, stats):
     return out
 
 
+# ── LLM 整理後的斷句合併 ──
+# whisper 常把一句話切在兩段（「我今天慢」「慢的協助。」「臺大婦產」「科主任陳思源…」），LLM 一段一段整理、只能拆不能併。
+# 同一人、同一支影片、前段沒有句末標點、時間相接的相鄰段落併成一段，文字直接相接（多半斷在詞中間）。
+# 下一段開頭是切段依據（點名、案號、款項目、程序宣告），或主席段中間有點名，就不併：切段器只看段首，併了 section 會消失或起點前移。
+# 2026-12-16 用 38 場終結版-2 驗證：併 1,607 處，抽 40 處全對，section 只有 5 場小幅變動（都是變好或中性）。
+# 已知沒修到：「我們合併處理第二到」「七案…」（下一段以案號開頭，為了保住案號 section 不併）。
+MERGE_MAX_GAP = 3.0
+_TERM_END = re.compile(r'[。？！?!…」』）)；]$')
+_MNUM = r"[0-9０-９一二三四五六七八九十百零〇]+"
+_NEXT_CUE = re.compile(r'^(?:好|那|OK|來|是|對|謝謝)?[，,]?(?:接下來|接著|再來|下一位|現在|首先|然後|那我們|我們|那)?[，,]?(?:'
+                       r'(?:有請|請|邀請)[^，。]{0,20}?(?:委員|召委|教授|研究員|理事長|秘書長|執行長|律師|代表|部長|主委|首長|說明|報告|發言|質詢|宣讀)'
+                       r'|(?:進行|處理|來看|看)?第?\s*' + _MNUM + r'\s*[案目項款]'
+                       r'|進行[^，。]{0,6}?(?:詢答|報告|討論|質詢|處理|表決|宣讀)|繼續(?:開會|進行|處理|審查)'
+                       r'|開始[^，。]{0,4}?(?:開會|詢答|進行|質詢|處理|協商|審查)|(?:開會|散會|休息))')
+# 主席段中間的點名（同 segment_budget.CALL_LEG；不 import 那個模組，免得轉接層依賴切分器）
+_CALL_NUM = r"[0-9０-９一二三四五六七八九十百零〇]+(?:[-－之][0-9０-９一二三四五六七八九十]+)?"
+_CALL_IN = re.compile(r'請(?:登記)?(?:第\s*' + _CALL_NUM + r'\s*位)?[^。，]{0,8}?([一-鿿]{1,2}委員[一-鿿‧・ ]{1,10}|[一-鿿]{2,4}委員|[一-鿿]{2,4}召委)[^。]{0,6}(?:發言|質詢|詢問)')
+
+
+def merge_broken(paras, stats):
+    out = []
+    for p in paras:
+        q = out[-1] if out else None
+        if (q and q["label"] == p["label"] and q["ivod"] == p["ivod"] and q["text"] and p["text"]
+                and not _TERM_END.search(q["text"]) and p["start"] - q["end"] <= MERGE_MAX_GAP
+                and not _NEXT_CUE.match(p["text"])
+                and not (p["label"] == "主席" and _CALL_IN.search(p["text"]))):
+            q = dict(q)
+            out[-1] = q
+            q["text"] += p["text"]
+            q["end"] = max(q["end"], p["end"])
+            stats["LLM 斷句合併"] += 1
+            continue
+        out.append(p)
+    return out
+
+
 def is_loop(text, n=6, ratio=0.3):
     """一段裡 6 字片段的種類數 / 片段總數 < 0.3 → 同一句在重複（「我希望大家能夠感受到我自己的生活」×30）。"""
     t = re.sub(r'[，。\s]', '', text)
@@ -443,7 +480,7 @@ def build_pseudo_meet(meet_id, fix=False):
                 # 轉接層／規則層改過，段落對不齊，不套（要重新 export＋跑 LLM）
                 fix_stats["LLM 段數不符"] += 1
             else:
-                paras = apply_llm(paras, ov, fix_stats)
+                paras = merge_broken(apply_llm(paras, ov, fix_stats), fix_stats)
         regions = split_regions(paras)
         if q_day and not any(r == "施政質詢" for r, _ in regions):
             regions = recover_questioning(regions)
