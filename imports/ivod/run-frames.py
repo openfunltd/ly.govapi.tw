@@ -7,6 +7,8 @@ ivod-wav.php 在環境變數 IVOD_VIDEO_DIR（不公開的固定目錄，例 imp
   - 結果寫到 IVOD_FRAMES_DIR（預設 imports/ivod/frames）/{id}/（result.json＋頭像、投影片、表決等小圖），成功就刪 mp4；
     中斷或失敗留下的半套結果會清掉，ivod-wav 寫到一半的 .tmp.mp4 超過 2 小時沒動也清掉
   - 會議名稱有「公聽會」的（ivod-data/{id}.json）單人鏡頭的臉也收（外部專家不會出現在質詢的左右分割畫面）
+  - 分析成功就跑 publish-frames.py 發布給 lymeet 用的成品（目前是投影片的 slides.json＋縮圖，放 lydata/ivod-frames/{id}/）；
+    發布失敗只印錯誤、不算分析失敗，下一輪看到已經分析過但還沒發布的會補
   - 失敗記在 frames/{id}.fail，同一支失敗 3 次就放棄並刪 mp4，免得影片一直堆著佔空間
   - 每輪最多 --max-minutes 分鐘（run.php 對 5min 的作業超過 1 小時會砍掉），剩下的下一輪接著跑；
     一支影片也有逾時（影片長度的一半＋10 分鐘，最多 45 分鐘）
@@ -19,6 +21,15 @@ import argparse, glob, json, os, shutil, signal, subprocess, sys, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 MAX_FAIL = 3
+
+
+def publish(vid):
+    """發布成品（publish-frames.py）；失敗不影響分析結果，下一輪再補"""
+    r = subprocess.run(['nice', sys.executable, os.path.join(HERE, 'publish-frames.py'), vid], capture_output=True, text=True)
+    if r.returncode == 0:
+        print('  ' + r.stdout.strip())
+    else:
+        print(f'  {vid} 發布失敗：' + r.stderr.strip()[-300:], file=sys.stderr)
 
 
 def meeting_name(vid):
@@ -47,6 +58,13 @@ def main():
         return
     out_root = os.environ.get('IVOD_FRAMES_DIR') or os.path.join(HERE, 'frames')
     os.makedirs(out_root, exist_ok=True)
+    # 分析過但還沒發布的（上次發布失敗、或接上發布之前分析的）補發布
+    lydata = os.environ.get('LYDATA_DIR') or '/srv/data-20t-1/seagate-4t/lydata'
+    for rj in sorted(glob.glob(os.path.join(out_root, '*', 'result.json'))):
+        vid = os.path.basename(os.path.dirname(rj))
+        if not os.path.exists(os.path.join(lydata, 'ivod-frames', vid, 'slides.json')) and not a.dry:
+            print(f'{vid}: 補發布')
+            publish(vid)
     # .tmp.mp4 是 ivod-wav 還在寫的檔；超過 2 小時沒動就是中斷留下的殘檔
     for p in glob.glob(os.path.join(vdir, '*.tmp.mp4')):
         if time.time() - os.path.getmtime(p) > 7200:
@@ -90,6 +108,7 @@ def main():
             ok, msg = False, '逾時'
         if ok and os.path.exists(os.path.join(out_root, vid, 'result.json')):
             print(f'  {msg}')
+            publish(vid)
             os.remove(path)
             if os.path.exists(fail_file):
                 os.remove(fail_file)
