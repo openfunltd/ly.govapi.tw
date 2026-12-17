@@ -24,6 +24,7 @@ import argparse, collections, difflib, glob, hashlib, json, os, re, sys, urllib.
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+import budget_terms  # noqa: E402
 
 OUT_DIR = os.path.join(HERE, "asr-llm")
 SKILL_DIR = os.path.join(HERE, "asr-llm-skill")      # 每個版本一份 skill：{版本}.md
@@ -62,6 +63,23 @@ PROC_EXTRA = ["主決議", "凍結", "減列", "照列", "照案通過", "保留
               "詢答", "質詢", "備詢", "議事錄", "宣讀", "解凍", "動支", "書面報告", "專案報告", "公聽會", "黨團協商", "朝野協商", "散會", "休息",
               "繼續開會", "出席", "贊成", "反對", "棄權", "記名表決", "表決結果", "國是論壇", "討論事項", "報告事項", "無異議通過", "交付審查",
               "交付黨團協商", "已足法定人數", "未足法定人數", "清點人數", "按鈴", "表決卡"]
+
+
+BUDGET_VERSION = "終結版-3"   # 審總預算案的會議用這版（加「本日預算科目」，budget_terms.py）
+
+
+def version_num(version):
+    return int(re.sub(r"\D", "", version) or 0)
+
+
+def version_for(meet_id):
+    """這場會議用哪個版本：有哪一天的會議事由審總預算案就用 BUDGET_VERSION，其他照 VERSION。
+    整場同一版（lymeet、speech_ai 都是整場取編號最大的終結版，同一場混用版本會缺天）"""
+    import ivod_to_paras as T
+    try:
+        return BUDGET_VERSION if budget_terms.is_budget_meet(T.load_meet(meet_id)) else VERSION
+    except Exception:
+        return VERSION
 
 
 def day_dir(meet_id, date, version=VERSION):
@@ -249,6 +267,7 @@ def export(meet_id, date, version=VERSION):
     signup = speaker_signup(m)
     experts = [n for n in signup if not any(l.startswith(n) for l in leg_names)]
     sp = lambda s: re.sub(r'[\s　]+', ' ', s or "").strip()
+    budget = budget_terms.section(m, date) if version_num(version) >= 3 else ""
     lists = [
         "# 名單（公報前就有的資料；修人名、法案名、機關名、程序用語、說話者標籤只能用這裡的寫法）",
         "",
@@ -279,6 +298,7 @@ def export(meet_id, date, version=VERSION):
         "## 程序用語",
         "、".join(proc_terms()),
         "",
+        *(["## 本日預算科目（第五節；預算書寫法，只列名稱）", budget or "（無）", ""] if version_num(version) >= 3 else []),
         "## 議事日程案由（宣讀段對照用；第三節）",
         "\n".join(f"- 〔{k}〕{t}" for k, t in agenda) or "（無）",
         "",

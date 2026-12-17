@@ -44,6 +44,8 @@ VERSIONS = collections.OrderedDict([
                  "label": "AI 終結版：規則層之後交給 LLM（asr-llm-skill/終結版-1.md）修錯字、改說話者、換人處拆段、對照議事日程修宣讀、刪幻聽，再切段落；只有跑過 LLM 的日期有整理"}),
     ("終結版-2", {"fix": True, "llm": "終結版-2",
                  "label": "AI 終結版-2：同終結版-1，讀音不近的詞在上下文、列席官員、當天議題都確定合理時也可以換（asr-llm-skill/終結版-2.md）"}),
+    ("終結版-3", {"fix": True, "llm": "終結版-3",
+                 "label": "AI 終結版-3：同終結版-2，審總預算案的會議另給「本日預算科目」名單（OpenBudget 預算書的目、節、分支計畫、計畫名稱、用途別；budget_terms.py），科目名稱照預算書寫法修（asr-llm-skill/終結版-3.md）"}),
 ])
 
 MAPPINGS = {

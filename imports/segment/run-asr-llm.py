@@ -8,6 +8,11 @@
   - 這場會議沒有公報逐字稿（本機 imports/gazette/speech-state 沒有對到這場的公報文件；不打 LYAPI）
   - 還沒有 AI 修正版：asr-llm/{會議代碼}/{日期}/{版本}/done.json 不存在，或記錄的影片清單跟現在不一樣（下午又多了一支影片 → 整天重跑）
 
+版本：沒給 --version 時每場會議各自決定（asr_llm.version_for）：審總預算案的會議用 終結版-3（加本日預算科目），其他用 終結版-2。
+已經有舊版、要升級的會議日排在最後；但有新會議日的會議，它要升級的日子緊接在新日子後面跑。
+整場要同一版（lymeet、speech_ai 都取整場編號最大的終結版），所以一場會議有舊版的日子還沒升級完時，先不寫進 meet_ai_transcript，
+全部升級完那一輪才寫；這段期間 lymeet 繼續顯示舊版。
+
 LLM 這一步用 claude -p（Claude Code 的 claude.ai 登入，算訂閱額度，不是 API 計費）：
   system＝prompt.md、stdin＝chunk-NN.txt、不給任何工具、不存 session；一次只跑一片（主機記憶體有上限，不要平行）。
   每片的 token 用量記在 asr-llm/usage.jsonl。一片失敗重試一次，還是失敗這天就不組裝，下次再補（已完成的片不重跑）。
@@ -23,6 +28,12 @@ import argparse, datetime, glob, json, os, re, shutil, subprocess, sys, time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import asr_llm  # noqa: E402
+sys.path.insert(0, "/srv/config/slowdown-lib")
+try:
+    import slowdown  # 全站降速旗標（openfun-infra docs/slowdown-flag.md）：亮著就結束這一輪，下一輪 cron 再接著做，不卡著佔檔案鎖
+except ImportError:
+    slowdown = None
+SLOWED = []
 
 PY = sys.executable
 USAGE_LOG = os.path.join(asr_llm.OUT_DIR, "usage.jsonl")
@@ -134,6 +145,34 @@ def legacy_ivods(meet_id, date, version):
     return m.get("ivods") or sorted({p["ivod"] for p in m["paragraphs"] if p.get("ivod") is not None})
 
 
+_VER = {}
+
+
+def version_of(args, mid):
+    if args.version:
+        return args.version
+    if mid not in _VER:
+        _VER[mid] = asr_llm.version_for(mid)
+    return _VER[mid]
+
+
+def older_done(mid, date, version):
+    """這天有沒有比 version 舊的終結版已完成（有 → 這次是升級）"""
+    n = asr_llm.version_num(version)
+    return any(asr_llm.version_num(os.path.basename(os.path.dirname(f))) < n
+               for f in glob.glob(os.path.join(asr_llm.OUT_DIR, mid, date, "終結版-*", "done.json")))
+
+
+def pending_upgrade(mid, version):
+    """這場會議有舊版完成、但 version 還沒完成的日子"""
+    out = []
+    for dd in glob.glob(os.path.join(asr_llm.OUT_DIR, mid, "*")):
+        date = os.path.basename(dd)
+        if older_done(mid, date, version) and not os.path.exists(os.path.join(dd, version, "done.json")):
+            out.append(date)
+    return sorted(out)
+
+
 def candidates(args):
     now = datetime.datetime.now(TZ)
     since = (now - datetime.timedelta(days=args.days)).strftime("%Y-%m-%d")
@@ -142,11 +181,14 @@ def candidates(args):
     for (mid, date), vs in sorted(day_ivods(since).items(), key=lambda x: (x[0][1], x[0][0])):
         if args.meets and mid not in args.meets:
             continue
+        if mid in gz:
+            continue
+        ver = version_of(args, mid)
         ids = sorted(v["id"] for v in vs)
-        done = os.path.join(day_dir(mid, date, args.version), "done.json")
+        done = os.path.join(day_dir(mid, date, ver), "done.json")
         if os.path.exists(done) and json.load(open(done)).get("ivods") == ids:
             continue
-        if not os.path.exists(done) and legacy_ivods(mid, date, args.version) == ids:
+        if not os.path.exists(done) and legacy_ivods(mid, date, ver) == ids:
             # 這支程式之前（session 裡手動跑）就整理好的：補 done.json，不重跑
             if not args.dry_run:
                 json.dump({"ivods": ids, "legacy": True}, open(done, "w", encoding="utf-8"))
@@ -161,9 +203,10 @@ def candidates(args):
         if now - last < datetime.timedelta(minutes=args.grace):
             skipped.append((mid, date, f"最後一支影片 {last:%H:%M} 結束，未滿 {args.grace} 分鐘"))
             continue
-        if mid in gz:
-            continue
-        out.append((mid, date, ids))
+        out.append((mid, date, ids, ver, older_done(mid, date, ver)))
+    # 新會議日先跑；升級的排後面，但跟新會議日同一場的升級緊接著跑（不然那場要等全部升級完才能寫進索引）
+    new_meets = {o[0] for o in out if not o[4]}
+    out.sort(key=lambda o: (o[4] and o[0] not in new_meets, o[4], o[1], o[0]))
     return out, skipped
 
 
@@ -183,6 +226,9 @@ def run_chunks(d, deadline):
             log(f"  片 {k} 已失敗 {fails_n[k]} 次，不再試")   # 之前已通知過，不算這一輪的失敗，免得每 3 小時通知一次
             continue
         if time.time() > deadline:
+            return fails, True
+        if slowdown and slowdown.active():
+            SLOWED.append(k)
             return fails, True
         for attempt in (1, 2):
             t0 = time.time()
@@ -237,7 +283,7 @@ def main():
     ap.add_argument("meets", nargs="*", help="只跑這些會議代碼")
     ap.add_argument("--days", type=int, default=30)
     ap.add_argument("--grace", type=int, default=60, help="最後一支影片結束後等幾分鐘才算整天完成")
-    ap.add_argument("--version", default=asr_llm.VERSION)
+    ap.add_argument("--version", default=None, help="指定版本（預設每場會議自己決定，見檔頭）")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--max-minutes", type=int, default=90, help="這一輪最多跑多久（到了就不開新的片，下一輪接著做）")
     args = ap.parse_args()
@@ -254,6 +300,8 @@ def main():
             return 0
     if not args.dry_run and not args.meets and os.path.exists(COOLDOWN) and time.time() < os.path.getmtime(COOLDOWN):
         return 0
+    if not args.dry_run and slowdown and slowdown.active():
+        return 0               # 降速中：這一輪不開始（安靜結束，旗標拿掉後的下一輪 cron 再跑）
     todo, skipped = candidates(args)
     if args.dry_run:
         for mid, date, why in skipped:
@@ -261,22 +309,22 @@ def main():
     if not todo and not args.dry_run:
         return 0               # 5 分鐘一次，沒事就安靜結束，不寫 log
 
-    def state(m, d):
-        dd = day_dir(m, d, args.version)
+    def state(m, d, ver):
+        dd = day_dir(m, d, ver)
         if not os.path.exists(os.path.join(dd, "manifest.json")):
             return "還沒 export"
         return f"{len(glob.glob(os.path.join(dd, 'out-*.json')))}/{len(glob.glob(os.path.join(dd, 'chunk-*.txt')))} 片已完成"
-    log(f"要整理 {len(todo)} 個會議日" + "".join(f"\n  {m} {d}（{state(m, d)}）" for m, d, _ in todo))
+    log(f"要整理 {len(todo)} 個會議日" + "".join(f"\n  {m} {d} {ver}{'（升級）' if up else ''}（{state(m, d, ver)}）" for m, d, _, ver, up in todo))
     if args.dry_run or not todo:
         return 0
 
     deadline = time.time() + args.max_minutes * 60
     failed, index, stopped = [], [], False
-    for mid, date, ids in todo:
+    for mid, date, ids, ver, _up in todo:
         if time.time() > deadline:
             stopped = True
             break
-        d = day_dir(mid, date, args.version)
+        d = day_dir(mid, date, ver)
         done = os.path.join(d, "done.json")
         prev = json.load(open(done)) if os.path.exists(done) else None
         man = os.path.join(d, "manifest.json")
@@ -286,7 +334,7 @@ def main():
                 os.remove(f)
         if not os.path.exists(man):
             log(f"{mid} {date}：export")
-            asr_llm.export(mid, date, args.version)
+            asr_llm.export(mid, date, ver)
             m = json.load(open(man))
             m["ivods"] = ids
             json.dump(m, open(man, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
@@ -297,18 +345,28 @@ def main():
         if nfail:
             failed.append((mid, date))
             break          # 有一片失敗就先停（多半是登入過期或額度用完，其他片也會失敗），冷卻後再試
-        asr_llm.assemble(mid, date, args.version)
+        asr_llm.assemble(mid, date, ver)
         json.dump({"ivods": ids, "time": datetime.datetime.now(TZ).isoformat(timespec="seconds")},
                   open(done, "w", encoding="utf-8"))
-        if mid not in index:
-            index.append(mid)
+        if (mid, ver) not in index:
+            index.append((mid, ver))
 
-    if index:
-        log("寫進 meet_ai_transcript：" + " ".join(index))
-        subprocess.run([PY, os.path.join(HERE, "asr_segment.py"), *index, "--versions", args.version, "--index"],
-                       check=True, cwd=HERE)
+    for ver in dict.fromkeys(v for _, v in index):
+        mids = []
+        for mid, v in index:
+            if v != ver:
+                continue
+            left = pending_upgrade(mid, ver)
+            if left:
+                log(f"{mid}：還有 {len(left)} 天沒升級到 {ver}（{' '.join(left)}），整場升級完才寫進 meet_ai_transcript")
+            else:
+                mids.append(mid)
+        if mids:
+            log(f"寫進 meet_ai_transcript（{ver}）：" + " ".join(mids))
+            subprocess.run([PY, os.path.join(HERE, "asr_segment.py"), *mids, "--versions", ver, "--index"],
+                           check=True, cwd=HERE)
     if stopped:
-        log(f"到了這一輪的時間上限 {args.max_minutes} 分鐘，剩下的下一輪接著做")
+        log("全站降速旗標亮著，這一輪先停，下一輪 cron 再接著做" if SLOWED else f"到了這一輪的時間上限 {args.max_minutes} 分鐘，剩下的下一輪接著做")
     if failed:
         open(COOLDOWN, "w").close()
         os.utime(COOLDOWN, (time.time() + 3600, time.time() + 3600))
