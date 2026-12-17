@@ -2,6 +2,7 @@
 
 include(__DIR__ . '/../../init.inc.php');
 include(__DIR__ . '/../../LawLib.php');
+require_once '/srv/config/slowdown-lib/slowdown.php';   // 全站降速旗標：降速中每部法律處理前暫停
 
 date_default_timezone_set('Asia/Taipei');
 
@@ -13,6 +14,9 @@ class CustomError extends Exception{
 
 class Exporter
 {
+    // 輸出格式或解析邏輯改了要加一，讓所有法律重做
+    const STATE_VERSION = 1;
+
     public static function file_get_contents($file)
     {
         //error_log($file);
@@ -664,13 +668,57 @@ class Exporter
         }
         fclose($fp);
 
+        // 只處理有變動的法律：以「一部法律的連續幾列」為單位算指紋（各版本的 csv 列、law_cache 檔的大小與修改時間、
+        // 現行版本、三讀後流程、本程式的 STATE_VERSION），跟上次成功跑完時一樣就整部跳過，不讀 law_cache、不寫 ES、不寫 laws-result。
+        // 以前每 3 小時把 7259 部法律、約 48 萬筆條文全部重寫一次（讀 395MB、寫 341MB＋ES）。
+        // force=1：全部重做
+        $state_file = __DIR__ . '/law-data/import-law-content-state.json';
+        $old_state = getenv('force') ? [] : (json_decode(@file_get_contents($state_file), true) ?: []);
+        $new_state = [];
+        $all_rows = [];
         $fp = fopen(__DIR__ . '/law-data/laws-versions.csv', 'r');
         fgetcsv($fp);
+        while ($rows = fgetcsv($fp)) {
+            $all_rows[] = $rows;
+        }
+        fclose($fp);
+        $blocks = [];
+        foreach ($all_rows as $rows) {
+            if (!$blocks or end($blocks)[0][0] !== $rows[0]) {
+                $blocks[] = [];
+            }
+            $blocks[count($blocks) - 1][] = $rows;
+        }
+        $sig_of = function ($block) use ($law_latest_versions) {
+            $parts = [self::STATE_VERSION, $law_latest_versions[$block[0][0]] ?? null];
+            foreach ($block as $rows) {
+                list($id, $title, $versions, $types) = $rows;
+                $v0 = explode(';', $versions)[0];
+                $cache_file = __DIR__ . "/law-data/law_cache/{$id}-{$v0}.json";
+                $st = @stat($cache_file);
+                $date_action = LawLib::getVersionIdFromString($v0, $id);
+                $version_id = "{$id}:{$date_action['date']}-{$date_action['action']}";
+                $parts[] = [$rows, $st ? [$st['size'], $st['mtime']] : null, PostThirdReading::getVersionHistories($version_id),
+                    file_exists(__DIR__ . "/law-data/laws-result/{$version_id}.json")];
+            }
+            return md5(json_encode($parts));
+        };
+        $skipped = $done = 0;
 
         $reasons = null;
         $reason_law = null;
         $content_version = null;
-        while ($rows = fgetcsv($fp)) {
+        foreach ($blocks as $block) {
+          $sig = $sig_of($block);
+          $law_id = $block[0][0];
+          if (($old_state[$law_id] ?? null) === $sig) {
+              $new_state[$law_id] = $sig;
+              $skipped ++;
+              continue;
+          }
+          Slowdown::wait();
+          $done ++;
+          foreach ($block as $rows) {
             list($id, $title, $versions, $types) = $rows;
 
             $version_data = new StdClass;
@@ -787,9 +835,15 @@ class Exporter
                 Elastic::dbBulkInsert('law_content', $law_content_id, $law_content_data);
             }
             file_put_contents(__DIR__ . "/law-data/laws-result/{$version_id}.json", json_encode($version_data, JSON_UNESCAPED_UNICODE));
+          }
+          // 剛寫的 laws-result、重建的 law_cache 會改變指紋，處理完再算一次
+          $new_state[$law_id] = $sig_of($block);
         }
-        fclose($fp);
         Elastic::dbBulkCommit();
+        // ES 都寫進去了才記狀態（中途失敗的話下次整批重做）
+        file_put_contents($state_file . '.tmp', json_encode($new_state));
+        rename($state_file . '.tmp', $state_file);
+        error_log(sprintf("法律條文：處理 %d 部、沒變跳過 %d 部", $done, $skipped));
     }
 }
 
