@@ -105,7 +105,24 @@ class GazetteSpeechParser
             return [self::legislatorName($m[1], $term), '委員', '書面' . $m[2]];
         }
         if (preg_match('#^(.{1,2})委員(.+)$#u', $raw, $m)) {
-            return [self::legislatorName($m[1] . $m[2], $term), '委員', '委員'];
+            // 「X委員Y」原則上是立委，但這兩種要對照這屆立委名單，對不到才改判（名單讀不到、沒給屆次就照舊當立委）：
+            // - 委員長／副委員長：「徐委員長佳青」是僑委會委員長徐佳青，不是立委「徐長佳青」；「信副委員長世昌」
+            // - NCC、公平會等合議制機關的委員也寫「X委員Y」：組起來是 2～4 字人名、又不像哪位立委的錯字（「丁委員手中」＝丁守中）
+            // 名字後面還接字的（「林委員淑芬書面意見」「李委員桐豪等所提修正動議」）照舊當立委
+            $name = $m[1] . $m[2];
+            if (self::isLegislator($name, $term) === false) {
+                if (preg_match('#^([\x{3400}-\x{4dbf}\x{4e00}-\x{9fff}\x{f900}-\x{faff}]{1,2}?)(副?委員長)([\x{3400}-\x{4dbf}\x{4e00}-\x{9fff}\x{f900}-\x{faff}]{1,3})$#u', $raw, $t)) {
+                    return [$t[1] . $t[3], '官員', $t[2]];
+                }
+                // 「主任委員」漏字：「曾任委員銘宗」「馮主委員世寬」（曾銘宗、馮世寬）；「主任委員吉仲」只有名
+                if (preg_match('#^([\x{3400}-\x{4dbf}\x{4e00}-\x{9fff}\x{f900}-\x{faff}]??)(主任|主|任)委員([\x{3400}-\x{4dbf}\x{4e00}-\x{9fff}\x{f900}-\x{faff}]{1,3})$#u', $raw, $t)) {
+                    return [$t[1] . $t[3], '官員', '主任委員'];
+                }
+                if (preg_match('#^[\x{3400}-\x{4dbf}\x{4e00}-\x{9fff}\x{f900}-\x{faff}]{2,4}$#u', $name) and !str_starts_with($m[2], '會') and !preg_match('#^(提案|總召|召委|主委|參謀長)$#u', $m[2]) and !preg_match('#提案$#u', $name) and !self::nearLegislator($name, $term)) {
+                    return [$name, '官員', '委員'];
+                }
+            }
+            return [self::legislatorName($name, $term), '委員', '委員'];
         }
         // 公聽會附的「兼任副教授李得全書面資料」「內政部書面資料」「秘書長彭揚凱書面資料」
         if (preg_match('#^(.+?)書面(資料|意見|報告)$#u', $raw, $m)) {
@@ -413,10 +430,57 @@ class GazetteSpeechParser
     // 姓名比對用的 key：去空白、音節點、括號，英文轉小寫（IVOD 寫「鄭天財Sra．Kacaw」「鄭天財(Sra．Kacaw)」，公報寫「鄭天財Sra Kacaw」）
     public static function nameKey($name)
     {
-        return strtolower(preg_replace('#[\s　．‧·()（）]+#u', '', (string)$name));
+        // NFC：公報偶爾用 CJK 相容表意字（「李」U+F9E1），看起來一樣但對不到名單
+        $name = (string)$name;
+        if (class_exists('Normalizer')) $name = Normalizer::normalize($name, Normalizer::FORM_C) ?: $name;
+        return strtolower(preg_replace('#[\s　．‧·()（）]+#u', '', $name));
     }
 
     protected static $_legislator_keys = [];
+
+    /** 是不是這屆的立委（含別名）；沒有屆次或名單讀不到回 null（呼叫端照舊處理） */
+    public static function isLegislator($name, $term)
+    {
+        if (!$term) return null;
+        self::legislatorName('', $term);   // 載入名單
+        $keys = self::$_legislator_keys[$term] ?? [];
+        if (!$keys) return null;
+        $q = self::nameKey($name);
+        return isset($keys[$q]) or self::legislatorName($name, $term) !== $name;
+    }
+
+    /**
+     * 像不像這屆某位立委的名字寫錯：只差一次增、刪、改或相鄰兩字對調（「丁手中」丁守中、「林福德」林德福、
+     * 「鐘佳濱」鍾佳濱、「吳怡玎那」吳怡玎、「你呂玉玲」呂玉玲）
+     */
+    public static function nearLegislator($name, $term)
+    {
+        $a = mb_str_split(self::nameKey($name));
+        foreach (self::$_legislator_keys[$term] ?? [] as $k => $full) {
+            $b = mb_str_split($k);
+            if (abs(count($a) - count($b)) > 1) continue;
+            if (self::editDistance($a, $b) <= 1) return true;
+        }
+        return false;
+    }
+
+    /** 編輯距離（增、刪、改、相鄰對調各算 1） */
+    protected static function editDistance(array $a, array $b)
+    {
+        $n = count($a); $m = count($b); $d = [];
+        for ($i = 0; $i <= $n; $i ++) $d[$i][0] = $i;
+        for ($j = 0; $j <= $m; $j ++) $d[0][$j] = $j;
+        for ($i = 1; $i <= $n; $i ++) {
+            for ($j = 1; $j <= $m; $j ++) {
+                $c = $a[$i - 1] === $b[$j - 1] ? 0 : 1;
+                $d[$i][$j] = min($d[$i - 1][$j] + 1, $d[$i][$j - 1] + 1, $d[$i - 1][$j - 1] + $c);
+                if ($i > 1 and $j > 1 and $a[$i - 1] === $b[$j - 2] and $a[$i - 2] === $b[$j - 1]) {
+                    $d[$i][$j] = min($d[$i][$j], $d[$i - 2][$j - 2] + 1);
+                }
+            }
+        }
+        return $d[$n][$m];
+    }
 
     /**
      * 委員姓名對回 legislator 資料的寫法（GazetteParser::getNameList 含別名）；對不到就原樣回傳。
