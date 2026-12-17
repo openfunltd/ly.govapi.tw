@@ -184,7 +184,7 @@ def rows_final(meet_id, date, version):
             name, role = "主席", "主席"
         elif role_of(raw) == "委員":
             name, role = clean_name(raw), "委員"
-        elif raw in ("在場人員", ""):
+        elif raw in ("在場人員", "宣讀人員", ""):
             name, role = raw or "在場人員", "其他"
         else:
             name, role = clean_name(raw), "官員"     # 「劉部長世芳」→「劉世芳」，跟公報 speech 的 發言者 一樣
@@ -273,11 +273,39 @@ def rows_asr(full_ids, clip_ids):
     return rows
 
 
+_OFFICIAL_INFO = None
+
+
+def official_info():
+    """公報寫法 → (職稱, 機關)：公報發言裡同一個寫法（劉部長世芳）最近一次的 發言者職稱、發言者機關。
+    AI 版的說話者標籤是公報寫法但沒有職稱機關，用這個補（第 11 屆起，一次約 3 秒）"""
+    global _OFFICIAL_INFO
+    if _OFFICIAL_INFO is not None:
+        return _OFFICIAL_INFO
+    m, after = {}, None
+    while True:
+        comp = {"size": 1000, "sources": [{"r": {"terms": {"field": "speaker_raw"}}}]}
+        if after:
+            comp["after"] = after
+        agg = E.search("speech", {"size": 0, "query": {"bool": {"filter": [{"exists": {"field": "speaker_org"}}, {"range": {"date": {"gte": "2024-02-01"}}}]}},
+                                  "aggs": {"x": {"composite": comp, "aggs": {"h": {"top_hits": {"size": 1, "sort": [{"date": "desc"}], "_source": ["speaker_title", "speaker_org"]}}}}}})["aggregations"]["x"]
+        for b in agg["buckets"]:
+            src = b["h"]["hits"]["hits"][0]["_source"]
+            m[b["key"]["r"]] = (src.get("speaker_title"), src.get("speaker_org"))
+        after = agg.get("after_key")
+        if not agg["buckets"] or not after:
+            break
+    _OFFICIAL_INFO = m
+    return m
+
+
 def to_docs(meet, date, source, version, rows, starts):
     now = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8))).isoformat(timespec="seconds")
     docs = []
     for i, r in enumerate(rows, 1):
         st = r.get("start_iso") or starts.get(r["ivod_id"])
+        if r.get("speaker_role") == "官員" and not r.get("speaker_org") and r.get("speaker_raw") in official_info():
+            r["speaker_title"], r["speaker_org"] = official_info()[r["speaker_raw"]]
         docs.append({
             "id": r["id"], "meet_id": meet["會議代碼"], "meet_type": meet.get("會議種類"), "term": meet.get("屆"),
             "sessionPeriod": meet.get("會期"), "committees": [int(x) for x in (meet.get("委員會代號") or [])],
