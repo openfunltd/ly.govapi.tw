@@ -118,7 +118,8 @@ class GazetteSpeechParser
                 if (preg_match('#^([\x{3400}-\x{4dbf}\x{4e00}-\x{9fff}\x{f900}-\x{faff}]??)(主任|主|任)委員([\x{3400}-\x{4dbf}\x{4e00}-\x{9fff}\x{f900}-\x{faff}]{1,3})$#u', $raw, $t)) {
                     return [$t[1] . $t[3], '官員', '主任委員'];
                 }
-                if (preg_match('#^[\x{3400}-\x{4dbf}\x{4e00}-\x{9fff}\x{f900}-\x{faff}]{2,4}$#u', $name) and !str_starts_with($m[2], '會') and !preg_match('#^(提案|總召|召委|主委|參謀長)$#u', $m[2]) and !preg_match('#提案$#u', $name) and !self::nearLegislator($name, $term)) {
+                if (preg_match('#^[\x{3400}-\x{4dbf}\x{4e00}-\x{9fff}\x{f900}-\x{faff}]{2,4}$#u', $name) and !str_starts_with($m[2], '會') and !preg_match('#^(提案|總召|召委|主委|參謀長)$#u', $m[2]) and !preg_match('#提案$#u', $name)
+                    and self::notLegislatorTypo($name, $term)) {
                     return [$name, '官員', '委員'];
                 }
             }
@@ -449,6 +450,49 @@ class GazetteSpeechParser
         return isset($keys[$q]) or self::legislatorName($name, $term) !== $name;
     }
 
+    protected static $_officials = null;
+
+    /**
+     * 公報裡以官員身分出現過 3 次以上的名字（「王部長美花」→ 王美花）：跟立委只差一個字（王美惠）也不是錯字。
+     * 讀 ES speech 一次、整個 process 共用；讀不到回 false（照舊用錯字判斷）
+     */
+    public static function isKnownOfficial($name)
+    {
+        if (is_null(self::$_officials)) {
+            self::$_officials = [];
+            try {
+                $after = null;
+                do {
+                    $comp = ['size' => 5000, 'sources' => [['n' => ['terms' => ['field' => 'speaker_name']]]]];
+                    if ($after) $comp['after'] = $after;
+                    $r = Elastic::dbQuery('/{prefix}speech/_search', 'GET', json_encode(['size' => 0,
+                        'query' => ['term' => ['speaker_role' => '官員']], 'aggs' => ['c' => ['composite' => $comp]]]));
+                    foreach ($r->aggregations->c->buckets as $b) {
+                        if ($b->doc_count >= 3) self::$_officials[self::nameKey($b->key->n)] = true;
+                    }
+                    $after = $r->aggregations->c->after_key ?? null;
+                } while ($after and count($r->aggregations->c->buckets));
+            } catch (Throwable $e) {
+            }
+        }
+        return isset(self::$_officials[self::nameKey($name)]);
+    }
+
+    /**
+     * 不像這屆立委名字的錯字；像的話，名字本身當過官員（王美花≒立委王美惠）而那位立委沒當過官員才算不是錯字
+     * （李俊挹≒李俊俋：李俊俋後來也當官，公報的錯字也出現在官員發言裡，仍當錯字）
+     */
+    public static function notLegislatorTypo($name, $term)
+    {
+        $near = self::nearLegislator($name, $term);
+        if (!$near) return true;
+        if (!self::isKnownOfficial($name)) return false;
+        foreach ($near as $full) {
+            if (self::isKnownOfficial($full)) return false;
+        }
+        return true;
+    }
+
     /**
      * 像不像這屆某位立委的名字寫錯：只差一次增、刪、改或相鄰兩字對調（「丁手中」丁守中、「林福德」林德福、
      * 「鐘佳濱」鍾佳濱、「吳怡玎那」吳怡玎、「你呂玉玲」呂玉玲）
@@ -456,12 +500,13 @@ class GazetteSpeechParser
     public static function nearLegislator($name, $term)
     {
         $a = mb_str_split(self::nameKey($name));
+        $out = [];
         foreach (self::$_legislator_keys[$term] ?? [] as $k => $full) {
             $b = mb_str_split($k);
             if (abs(count($a) - count($b)) > 1) continue;
-            if (self::editDistance($a, $b) <= 1) return true;
+            if (self::editDistance($a, $b) <= 1) $out[$full] = $full;
         }
-        return false;
+        return array_values($out);   // 像的那幾位立委（空陣列＝都不像）
     }
 
     /** 編輯距離（增、刪、改、相鄰對調各算 1） */
