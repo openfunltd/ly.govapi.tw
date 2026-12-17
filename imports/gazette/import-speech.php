@@ -98,8 +98,9 @@ if (!$dry) {
 }
 
 // ---- 收集要處理的公報子文件：lcidc_id → 會議與公報發言紀錄 ----
+// 單場重跑（meet_id=）也先收全部文件：連到這場的文件可能列在別場的公報發言紀錄（院會依時間行改連、委員會章節補連），
+// 下面改連完才只留最後連到這場的
 $must = [['exists' => ['field' => '公報發言紀錄']]];
-if ($only_meet) $must[] = ['term' => ['meet_id.keyword' => $only_meet]];
 if ($only_term) $must[] = ['term' => ['term' => $only_term]];
 if (getenv('meet_type')) $must[] = ['term' => ['meet_type.keyword' => getenv('meet_type')]];
 $targets = [];
@@ -263,6 +264,10 @@ $link_log = [];
         $targets[$lcidc_id]['meets'] = [$others[0]->meet_id => $others[0]];
     }
 })();
+if ($only_meet) {
+    $targets = array_filter($targets, fn($tg) => isset($tg['meets'][$only_meet]));
+    $link_log = array_values(array_filter($link_log, fn($l) => str_contains($l, $only_meet)));
+}
 foreach ($link_log as $l) error_log($l);
 if (getenv('link_dry')) exit(0);
 
