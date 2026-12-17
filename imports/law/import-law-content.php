@@ -682,6 +682,16 @@ class Exporter
             $all_rows[] = $rows;
         }
         fclose($fp);
+        // 保險：ES 的法律版本比版本清單少（index 被清空、重建），狀態檔就不可信，全部重匯
+        try {
+            $es_count = intval(Elastic::dbQuery('/{prefix}law_version/_count')->count ?? 0);
+        } catch (Exception $e) {
+            $es_count = 0;
+        }
+        if ($old_state and $es_count < count($all_rows)) {
+            error_log(sprintf("ES law_version 只有 %d 筆，版本清單 %d 列，全部重匯", $es_count, count($all_rows)));
+            $old_state = [];
+        }
         $blocks = [];
         foreach ($all_rows as $rows) {
             if (!$blocks or end($blocks)[0][0] !== $rows[0]) {
