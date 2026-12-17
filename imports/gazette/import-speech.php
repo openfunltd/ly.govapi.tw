@@ -129,6 +129,143 @@ while (count($ret->hits->hits)) {
     $ret = Elastic::dbQuery('/_search/scroll', 'POST', json_encode(['scroll' => '5m', 'scroll_id' => $ret->_scroll_id]));
 }
 
+// ---- 委員會紀錄章節對回會議：會議資料的公報發言紀錄常漏連（開兩天的會議第二天、整場沒連）或連錯場 ----
+// 公報目錄的章節標題寫明「{委員會}第{N}次會議」「{委員會}、{委員會}委員會第{N}次聯席會議」「全院委員會第{N}次會議」，
+// 加上目錄的屆、會期就能直接算出會議代碼（不用日期：目錄日期常差幾天，例：1155004_00004 是 06-11 那天卻標 06-10）。
+// 沒連到任何會議的章節補連；連到的會議不是標題那場的（例：外交及國防委員會的紀錄 1135801_00002 連到內政委員會）改連。
+// 院會章節的標題沒有會次，改看文件時間行的日期：連到的院會沒有這天、同會期剛好另一場院會有這天，就改連那場
+// （例：11410402 是 院會-11-4-13 的 12-16，連到 院會-11-4-12）。
+// link_dry=1：只印補連／改連的清單，不匯入
+$link_log = [];
+(function () use (&$targets, &$link_log, $only_meet, $only_term, $state_dir) {
+    $names = [];
+    $ret = Elastic::dbQuery('/{prefix}committee/_search', 'POST', json_encode(['size' => 100, '_source' => ['comtCd', 'comtName']]));
+    foreach ($ret->hits->hits as $hit) {
+        $names[preg_replace('#委員會$#u', '', $hit->_source->comtName)] = intval($hit->_source->comtCd);
+    }
+    $chapters = [];
+    foreach (glob(__DIR__ . '/gazette-agenda-data/*.json') as $f) {
+        $d = json_decode(file_get_contents($f));
+        if (intval($d->agendaType ?? 0) !== 3 or empty($d->term) or empty($d->sessionPeriod)) continue;
+        if ($only_term and intval($d->term) !== $only_term) continue;
+        if (GazettePageLocator::misnumbered($d->gazette_id)) continue;
+        $sub = preg_replace('#^委員會紀錄#u', '', trim($d->subject ?? ''));
+        if (!preg_match('#^(.{2,80}?)第(\d+)次(全體委員會議|聯席會議|會議)#u', $sub, $m)) continue;
+        $n = intval($m[2]);
+        if (preg_match('#^全院委員會$#u', $m[1])) {
+            $mid = "全院委員會-{$d->term}-{$d->sessionPeriod}-{$n}";
+        } else {
+            $codes = [];
+            foreach (explode('、', preg_replace('#委員會$#u', '', $m[1])) as $nm) {
+                if (!isset($names[$nm])) { $codes = null; break; }
+                $codes[] = $names[$nm];
+            }
+            if (!$codes) continue;
+            $mid = ($m[3] === '聯席會議' or count($codes) > 1)
+                ? ['聯席', intval($d->term), intval($d->sessionPeriod), $codes, $n]
+                : "委員會-{$d->term}-{$d->sessionPeriod}-{$codes[0]}-{$n}";
+        }
+        $lcs = [];
+        foreach ((array)($d->docUrls ?? []) as $u) {
+            if (preg_match('#LCIDC01_(\d+_\d+)\.doc#', $u, $mm)) $lcs[] = $mm[1];
+        }
+        if ($lcs) $chapters[] = [$d, $mid, $lcs];
+    }
+    if (!$chapters) return;
+    // 會議：委員會、全院委員會用會議代碼直接查；聯席會議的委員會順序不一定跟標題一樣，用委員會集合＋會次比
+    $src = ['meet_id', 'meet_type', 'term', 'sessionPeriod', 'committees', 'dates'];
+    $meets = [];
+    $ids = array_values(array_unique(array_filter(array_map(fn($c) => is_string($c[1]) ? $c[1] : null, $chapters))));
+    foreach (array_chunk($ids, 500) as $chunk) {
+        $ret = Elastic::dbQuery('/{prefix}meet/_search', 'POST', json_encode(['size' => 1000, 'query' => ['terms' => ['meet_id.keyword' => $chunk]], '_source' => $src]));
+        foreach ($ret->hits->hits as $hit) $meets[$hit->_source->meet_id] = $hit->_source;
+    }
+    $joint = [];
+    $ret = Elastic::dbQuery('/{prefix}meet/_search?scroll=2m', 'POST', json_encode(['size' => 1000, 'query' => ['term' => ['meet_type.keyword' => '聯席會議']], '_source' => $src]));
+    while (count($ret->hits->hits)) {
+        foreach ($ret->hits->hits as $hit) {
+            $x = $hit->_source;
+            if (!preg_match('#^聯席會議-(\d+)-(\d+)-([\d,]+)-(\d+)$#', $x->meet_id, $mm)) continue;
+            $cs = array_map('intval', explode(',', $mm[3]));
+            sort($cs);
+            $joint[implode('|', [$mm[1], $mm[2], implode(',', $cs), $mm[4]])] = $x;
+        }
+        $ret = Elastic::dbQuery('/_search/scroll', 'POST', json_encode(['scroll' => '2m', 'scroll_id' => $ret->_scroll_id]));
+    }
+    // 聯席會議同一組委員會偶有兩個會議代碼（委員會順序不同：聯席會議-11-3-23,22-1／聯席會議-11-3-22,23-1），視為同一場
+    $norm = function ($meet_id) {
+        if (preg_match('#^聯席會議-(\d+)-(\d+)-([\d,]+)-(\d+)$#', $meet_id, $mm)) {
+            $cs = explode(',', $mm[3]);
+            sort($cs);
+            return "聯席會議-{$mm[1]}-{$mm[2]}-" . implode(',', $cs) . "-{$mm[4]}";
+        }
+        return $meet_id;
+    };
+    // 同一份文件可能是好幾個章節（各委員會第 1 次會議選召委寫在同一份）：一份文件收齊所有章節算出的會議再比
+    $by_lcidc = [];
+    foreach ($chapters as [$d, $mid, $lcs]) {
+        if (is_array($mid)) {
+            [, $t, $sp, $cs, $n] = $mid;
+            sort($cs);
+            $meet = $joint[implode('|', [$t, $sp, implode(',', $cs), $n])] ?? null;
+        } else {
+            $meet = $meets[$mid] ?? null;
+        }
+        if (!$meet) continue;
+        // 會議日期跟目錄日期差太多就不信（標題會次打錯之類）
+        $cd = strtotime($d->meetingDate[0] ?? '') ?: null;
+        if ($cd and $meet->dates and min(array_map(fn($x) => abs(strtotime($x) - $cd), $meet->dates)) > 31 * 86400) continue;
+        foreach ($lcs as $lcidc_id) {
+            $by_lcidc[$lcidc_id]['meets'][$meet->meet_id] = $meet;
+            $by_lcidc[$lcidc_id]['chapter'] ??= [$d, $lcs];
+        }
+    }
+    foreach ($by_lcidc as $lcidc_id => $x) {
+        [$d, $lcs] = $x['chapter'];
+        $linked = array_keys($targets[$lcidc_id]['meets'] ?? []);
+        if (array_intersect(array_map($norm, $linked), array_map($norm, array_keys($x['meets'])))) continue;
+        $to = array_keys($x['meets']);
+        if ($only_meet and !in_array($only_meet, $to, true)) {
+            unset($targets[$lcidc_id]);   // 單場重跑時，連錯到這場的章節不在這場處理
+            continue;
+        }
+        $record = $targets[$lcidc_id]['record'] ?? (object)['gazette_id' => $d->gazette_id, 'agenda_id' => $d->agenda_id,
+            'meetingDate' => (array)$d->meetingDate, 'page_start' => intval($d->pageStart) ?: null, 'page_end' => intval($d->pageEnd) ?: null,
+            'agenda_lcidc_ids' => $lcs];
+        $link_log[] = sprintf('%s: %s → %s（%s）', $lcidc_id, $linked ? '改連 ' . implode(',', $linked) : '補連', implode(',', $to), mb_substr(trim($d->subject), 0, 30));
+        $targets[$lcidc_id] = ['meets' => $x['meets'], 'record' => $record];
+    }
+    // 院會：用時間行日期（state 裡存的）檢查
+    $plenary = [];
+    foreach ($targets as $lcidc_id => $tg) {
+        $ids = array_keys($tg['meets']);
+        if (count($ids) === 1 and str_starts_with($ids[0], '院會-')) $plenary[$lcidc_id] = $tg['meets'][$ids[0]];
+    }
+    if (!$plenary) return;
+    $by_session = [];
+    $ret = Elastic::dbQuery('/{prefix}meet/_search?scroll=2m', 'POST', json_encode(['size' => 1000, 'query' => ['term' => ['meet_type.keyword' => '院會']], '_source' => $src]));
+    while (count($ret->hits->hits)) {
+        foreach ($ret->hits->hits as $hit) $by_session["{$hit->_source->term}-{$hit->_source->sessionPeriod}"][] = $hit->_source;
+        $ret = Elastic::dbQuery('/_search/scroll', 'POST', json_encode(['scroll' => '2m', 'scroll_id' => $ret->_scroll_id]));
+    }
+    foreach ($plenary as $lcidc_id => $meet) {
+        $st = @json_decode(@file_get_contents("{$state_dir}/{$lcidc_id}.json"), true);
+        $date = $st['date'] ?? null;
+        if (!$date or in_array($date, (array)($meet->dates ?? []), true)) continue;
+        $others = array_values(array_filter($by_session["{$meet->term}-{$meet->sessionPeriod}"] ?? [],
+            fn($x) => $x->meet_id !== $meet->meet_id and in_array($date, (array)($x->dates ?? []), true)));
+        if (count($others) !== 1) continue;
+        if ($only_meet and $others[0]->meet_id !== $only_meet) {
+            unset($targets[$lcidc_id]);
+            continue;
+        }
+        $link_log[] = sprintf('%s: 改連 %s → %s（時間行 %s）', $lcidc_id, $meet->meet_id, $others[0]->meet_id, $date);
+        $targets[$lcidc_id]['meets'] = [$others[0]->meet_id => $others[0]];
+    }
+})();
+foreach ($link_log as $l) error_log($l);
+if (getenv('link_dry')) exit(0);
+
 // ---- 黨團協商（公報版）：公報目錄「黨團協商」類的章節（gazette-agenda-data 的 section），用日期＋協商主題對到 黨團協商-{會議編號} ----
 // 會議的公報發言紀錄不列黨團協商，所以在這裡自己對。公報版是 Word 檔、有頁碼，同一場有公報版就不用下面 ppg 附件的 PDF。
 // 例：黨團協商-2025071433 會議頁沒有附件，紀錄刊在公報 1146701_00008（第 407–422 頁）。
