@@ -23,6 +23,7 @@ speech_ai 只存每一天「現行」的那一版：換成更優先的來源時�
   .venv/bin/python index-ai-speech.py --meet 委員會-11-6-15-10       # 只跑一場
   .venv/bin/python index-ai-speech.py --since 2026-01-01 --dry      # 只印每天會放什麼，不寫 ES
   --force：不管簽章，全部重寫
+  --quiet：每天都沒變時什麼都不印（cron/5min/ai-speech.php 用）
 """
 import argparse, collections, datetime, json, os, re, sys, time
 
@@ -297,6 +298,7 @@ def main():
     ap.add_argument("--meet")
     ap.add_argument("--dry", action="store_true")
     ap.add_argument("--force", action="store_true")
+    ap.add_argument("--quiet", action="store_true", help="每天都沒變時不印結尾統計（cron 用）")
     a = ap.parse_args()
 
     try:
@@ -386,7 +388,8 @@ def main():
         os.makedirs(os.path.dirname(STATE), exist_ok=True)
         json.dump(state, open(STATE + ".tmp", "w", encoding="utf-8"), ensure_ascii=False)
         os.replace(STATE + ".tmp", STATE)
-    print(f"完成 {time.time() - t0:.0f} 秒：", dict(cnt))
+    if not (a.quiet and set(cnt) <= {"沒變"}):
+        print(f"完成 {time.time() - t0:.0f} 秒：", dict(cnt))
 
 
 if __name__ == "__main__":
