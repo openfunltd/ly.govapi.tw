@@ -330,6 +330,23 @@ class GazetteTranscriptParser
         return intval($str); 
     }
 
+    /**
+     * 時間欄的民國日期 → Y-m-d。公報偶有打錯或 OCR 錯：「華民國115年3月19日」（少「中」）、「中華民國l14年」（l 當 1）、
+     * 「114年3月27日」（沒寫中華民國），都要認得；認不得回 null（呼叫端會退用公報目錄日期，目錄日期常差幾天）
+     */
+    public static function rocDate($s)
+    {
+        $s = preg_replace('/[\s　]/u', '', (string)$s);
+        if (!preg_match('#(?:中?華?民國)?([0-9lIｌ]{2,3})年(\d{1,2})月(\d{1,2})日#u', $s, $m)) {
+            return null;
+        }
+        $y = intval(str_replace(['l', 'I', 'ｌ'], '1', $m[1]));
+        if ($y < 80 or $y > 200 or $m[2] < 1 or $m[2] > 12 or $m[3] < 1 or $m[3] > 31) {
+            return null;
+        }
+        return sprintf('%d-%02d-%02d', $y + 1911, $m[2], $m[3]);
+    }
+
     public static function parse($content, $agendas = null, $hit_agenda = null, $with_votes = true)
     {
         $doc = new DOMDocument;
@@ -642,13 +659,13 @@ class GazetteTranscriptParser
                     continue 2;
                 }
             }
-            if (property_exists($ret, '時間') and preg_match('#中華民國(\d+)年(\d+)月(\d+)日#', $ret->{'時間'}, $matches)) {
-                $ret->date = sprintf('%d-%02d-%02d', $matches[1] + 1911, $matches[2], $matches[3]);
+            if (property_exists($ret, '時間') and ($d = self::rocDate($ret->{'時間'}))) {
+                $ret->date = $d;
             }
         }
         // 上面只在時間行之後還有別的行時才算日期；時間、地點、主席是第一個區塊的最後幾行就會漏掉
-        if (!property_exists($ret, 'date') and property_exists($ret, '時間') and preg_match('#中華民國\s*(\d+)\s*年\s*(\d+)\s*月\s*(\d+)\s*日#u', $ret->{'時間'}, $matches)) {
-            $ret->date = sprintf('%d-%02d-%02d', $matches[1] + 1911, $matches[2], $matches[3]);
+        if (!property_exists($ret, 'date') and property_exists($ret, '時間') and ($d = self::rocDate($ret->{'時間'}))) {
+            $ret->date = $d;
         }
         // 開頭不在第一個區塊：filterAgendaBlock 在最前面插了「段落：國是論壇」之類的標記區塊，時間行被擠到後面。
         // 只補日期（不補時間、地點、主席欄位，避免改到其他用途），往後找前幾個區塊開頭的時間行
@@ -656,8 +673,8 @@ class GazetteTranscriptParser
             foreach (array_slice($ret->blocks, 1, 5) as $blk) {
                 foreach (array_slice($blk, 0, 8) as $l) {
                     $t = preg_replace('/[\s　]/u', '', $l);
-                    if (preg_match('#^時間[:：]?中華民國(\d+)年(\d+)月(\d+)日#u', $t, $matches)) {
-                        $ret->date = sprintf('%d-%02d-%02d', $matches[1] + 1911, $matches[2], $matches[3]);
+                    if (preg_match('#^時間[:：]?(.*)$#u', $t, $matches) and ($d = self::rocDate($matches[1]))) {
+                        $ret->date = $d;
                         break 2;
                     }
                 }
