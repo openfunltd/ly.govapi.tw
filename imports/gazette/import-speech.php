@@ -798,9 +798,7 @@ foreach ($targets as $lcidc_id => $target) {
     foreach ($meet_ids as $mid) {
         foreach ($meet_docs[$mid] ?? [] as $other) {
             if ($other !== $lcidc_id and ($h = $get_header($other)) and ($h['date'] ?? null) === $my_date and !empty($h['header']['主席'])) {
-                $c = preg_split('#[\s　/、]+#u', trim(preg_replace('#[（(].*$#u', '', $h['header']['主席'])))[0];
-                [$cn] = GazetteSpeechParser::normalizeSpeaker($c, null, $meta['term']);
-                if ($cn and $cn !== '主席') $chairs[$cn] = true;
+                if ($cn = GazetteSpeechParser::chairName($h['header']['主席'], $meta['term'])) $chairs[$cn] = true;
             }
         }
     }

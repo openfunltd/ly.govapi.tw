@@ -72,6 +72,23 @@ class GazetteSpeechParser
      * 發言者原文 → [name, role, title]
      * role: 主席／委員／官員／其他
      */
+    /**
+     * 標題「主席」欄 → 主席姓名；不像名字的回 null。
+     * 續冊開頭直接是「主席：照協商結論通過。」這種發言時，解析器會把那句話當成主席欄（院會-11-6-8 1159101_00004），
+     * 有句讀標點或太長的就不是名字，交給同一場同一天其他文件的主席
+     */
+    public static function chairName($raw, $term = null)
+    {
+        $raw = trim(preg_replace('#[（(].*$#u', '', (string)$raw));
+        // 多位主席取第一位；羅馬拼音字與字之間的空白不切（鄭天財Sra Kacaw）
+        $raw = preg_split('#(?<![A-Za-z])[\s　]+|[\s　]+(?![A-Za-z])|[/、]+#u', $raw)[0] ?? '';
+        if ($raw === '' or preg_match('#[。，：:？?！!；;「」『』]#u', $raw) or mb_strlen($raw) > 25) {
+            return null;
+        }
+        [$name] = self::normalizeSpeaker($raw, null, $term);
+        return ($name === '主席' or $name === '') ? null : $name;
+    }
+
     public static function normalizeSpeaker($raw, $chair_name = null, $term = null)
     {
         // 去空白，但羅馬拼音字與字之間的空白保留（Sra Kacaw、Kolas Yotaka）
@@ -714,8 +731,7 @@ class GazetteSpeechParser
         $chair_name = null;
         if ($chair_raw) {
             // 「吳委員秉叡」「吳委員秉叡（召集委員）」
-            $chair_raw = preg_replace('#[（(].*$#u', '', $chair_raw);
-            [$chair_name] = self::normalizeSpeaker($chair_raw, null, $meta['term'] ?? null);
+            $chair_name = self::chairName($chair_raw, $meta['term'] ?? null);
         }
         $persons = (array)($ret->person_count ?? []);
 
@@ -831,14 +847,10 @@ class GazetteSpeechParser
                 // 解析器只讀第一個區塊的主席欄，前面插了「段落：國是論壇」標記區塊就讀不到（院會-11-6-6 國是論壇）：
                 // 用標題區塊的主席；續冊沒有標題，用匯入端給的同一場同一天其他文件的主席
                 if (!$chair_name) {
-                    $alt = trim(preg_replace('#[（(].*$#u', '', (string)($header['主席'] ?? '')));
-                    $alt = preg_split('#[\s　/、]+#u', $alt)[0] ?? '';
-                    if ($alt !== '') {
-                        [$chair_name] = self::normalizeSpeaker($alt, null, $meta['term'] ?? null);
-                    } elseif (!empty($meta['chair'])) {
+                    $chair_name = self::chairName($header['主席'] ?? '', $meta['term'] ?? null);
+                    if (!$chair_name and !empty($meta['chair'])) {
                         $chair_name = $meta['chair'];
                     }
-                    if ($chair_name === '主席') $chair_name = null;
                 }
             } elseif (strpos($first, '段落：議事錄：') === 0) {
                 $kind = '議事錄';
