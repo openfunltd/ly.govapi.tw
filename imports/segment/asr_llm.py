@@ -458,6 +458,45 @@ def assemble(meet_id, date, version=VERSION, min_ratio=0.5):
 
 # ── load（asr_segment.py 用）──
 
+_CN_DIGIT = {"零": 0, "〇": 0, "一": 1, "二": 2, "兩": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
+_CN_NUM = "[零〇一二兩三四五六七八九十百]+"
+
+
+def cn_int(s):
+    """國字數字 → 整數（十六、二十九、一百零五、三百一十）；不是數字回 None"""
+    if s.isdigit():
+        return int(s)
+    total, cur = 0, 0
+    for ch in s:
+        if ch in _CN_DIGIT:
+            cur = cur * 10 + _CN_DIGIT[ch] if cur and s[s.index(ch) - 1] in _CN_DIGIT else _CN_DIGIT[ch]
+        elif ch == "十":
+            total += (cur or 1) * 10
+            cur = 0
+        elif ch == "百":
+            total += (cur or 1) * 100
+            cur = 0
+        else:
+            return None
+    return total + cur
+
+
+_CASE_RE = re.compile(r"(第?)((?:" + _CN_NUM + r"|[0-9]+)(?:\s*(?:、|，|,|到|至|跟|和|及|與)\s*第?(?:" + _CN_NUM + r"|[0-9]+))*)\s*(?=案)")
+
+
+def case_numbers(text):
+    """案號寫法照公報：國字改阿拉伯數字（第十一案→第11案、二十九案→29案、第五案，第六案還有十一，十二案→…11，12案）。
+    「第」照原文不加不刪；不帶「第」的「一案」「兩案」（這一案、兩案）是量詞不改"""
+    def num(m):
+        if not m.group(1) and re.fullmatch(r"[一兩]", m.group(2)):
+            return m.group(0)
+        def one(x):
+            v = cn_int(x.group(0))
+            return str(v) if v is not None else x.group(0)
+        return m.group(1) + re.sub(_CN_NUM, one, m.group(2))
+    return _CASE_RE.sub(num, text)
+
+
 def load(meet_id, version=VERSION):
     """把這場會議各天的 result.json 填進 ivod_to_paras.LLM_OVERRIDE：{(會議代碼, 日期): {i: [pieces] 或 []}}。回傳有整理的日期。"""
     import ivod_to_paras as T
@@ -465,7 +504,8 @@ def load(meet_id, version=VERSION):
     for fn in sorted(glob.glob(os.path.join(OUT_DIR, meet_id, "*", version, "result.json"))):
         r = json.load(open(fn, encoding="utf-8"))
         key = (r["meet_id"], r["date"])
-        T.LLM_OVERRIDE[key] = {x["i"]: x["pieces"] for x in r["paragraphs"] if x.get("pieces") is not None}
+        T.LLM_OVERRIDE[key] = {x["i"]: [dict(pc, text=case_numbers(pc.get("text") or "")) for pc in x["pieces"]]
+                               for x in r["paragraphs"] if x.get("pieces") is not None}
         T.LLM_OVERRIDE_N[key] = r["n"]
         T.LLM_OVERRIDE_MODEL[key] = version
         T.LLM_OVERRIDE_HEADS[key] = r.get("heads")
