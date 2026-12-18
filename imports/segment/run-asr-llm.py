@@ -4,7 +4,8 @@
 挑選條件（一場會議的一天）：
   - 30 天內（--days）
   - 有 Full 影片的 AI 逐字稿，而且整天完成：本機 ivod-data 當天這場的 Full 影片全部有 whisperx、沒有還在錄的（沒有結束時間），
-    最後一支影片結束超過 1 小時（--grace，避免中午休息、下午還要續開時先跑了上午）
+    當天的 Full 影片都錄完、AI 轉錄都完成就跑（--grace 預設 0）。2026-09～12 的 185 個會議日只有 2 天有兩支以上 Full，
+    中間最長隔 119 分鐘，等 1 小時也擋不住；真的後來多一支 Full，影片清單變了會整天重做
   - 這場會議沒有公報逐字稿（本機 imports/gazette/speech-state 沒有對到這場的公報文件；不打 LYAPI）
   - 還沒有 AI 修正版：asr-llm/{會議代碼}/{日期}/{版本}/done.json 不存在，或記錄的影片清單跟現在不一樣（下午又多了一支影片 → 整天重跑）
 
@@ -14,14 +15,14 @@
 全部升級完那一輪才寫；這段期間 lymeet 繼續顯示舊版。
 
 LLM 這一步用 claude -p（Claude Code 的 claude.ai 登入，算訂閱額度，不是 API 計費）：
-  system＝prompt.md、stdin＝chunk-NN.txt、不給任何工具、不存 session；一次只跑一片（主機記憶體有上限，不要平行）。
+  system＝prompt.md、stdin＝chunk-NN.txt、不給任何工具、不存 session；同一天的片同時最多 3 個（PAR；infra 2026-12-17 同意，每個約 150MB），限流就降成一個。
   每片的 token 用量記在 asr-llm/usage.jsonl。一片失敗重試一次，還是失敗這天就不組裝，下次再補（已完成的片不重跑）。
 
 用法
   .venv/bin/python run-asr-llm.py --dry-run            # 只列出會跑哪些會議日
   .venv/bin/python run-asr-llm.py                      # 全部跑
   .venv/bin/python run-asr-llm.py 委員會-11-6-22-13     # 只跑指定會議（仍照上面條件挑日期）
-cron：cron/5min/asr-llm.php（影片轉錄完成後最快 5 分鐘＋--grace 就開始；沒有要跑的會議日時幾秒就結束）
+cron：cron/5min/asr-llm.php（影片轉錄完成後最快 5 分鐘就開始；沒有要跑的會議日時幾秒就結束）
 """
 import argparse, datetime, glob, json, os, re, shutil, subprocess, sys, time
 
@@ -148,11 +149,35 @@ def legacy_ivods(meet_id, date, version):
 _VER = {}
 
 
+# 舊會議日升級到新版（歷史補跑）：使用者 2026-12-17 為了省訂閱額度先暫停，只整理還沒有 AI 修正版的會議日；
+# 要恢復就設環境變數 ASR_LLM_UPGRADE=1
+UPGRADE = os.environ.get("ASR_LLM_UPGRADE") == "1"
+
+
+def common_version(mid):
+    """這場會議每個已完成的日子都有的最高終結版（沒有已完成的日子回 None）"""
+    have = []
+    for dd in glob.glob(os.path.join(asr_llm.OUT_DIR, mid, "*")):
+        vs = {os.path.basename(os.path.dirname(f)) for f in glob.glob(os.path.join(dd, "終結版-*", "done.json"))}
+        if vs:
+            have.append(vs)
+    if not have:
+        return None
+    both = set.intersection(*have)
+    return max(both, key=asr_llm.version_num) if both else None
+
+
 def version_of(args, mid):
     if args.version:
         return args.version
     if mid not in _VER:
-        _VER[mid] = asr_llm.version_for(mid)
+        want = asr_llm.version_for(mid)
+        if not UPGRADE:
+            # 不升級時，同一場的新會議日跟著舊日子的版本，整場才寫得進索引（lymeet 一場只用一個版本）
+            old = common_version(mid)
+            if old and asr_llm.version_num(old) < asr_llm.version_num(want):
+                want = old
+        _VER[mid] = want
     return _VER[mid]
 
 
@@ -203,33 +228,43 @@ def candidates(args):
         if now - last < datetime.timedelta(minutes=args.grace):
             skipped.append((mid, date, f"最後一支影片 {last:%H:%M} 結束，未滿 {args.grace} 分鐘"))
             continue
-        out.append((mid, date, ids, ver, older_done(mid, date, ver)))
+        up = older_done(mid, date, ver)
+        if up and not UPGRADE:
+            continue           # 已經有舊版 AI 修正版：暫不升級
+        out.append((mid, date, ids, ver, up))
     # 新會議日先跑；升級的排後面，但跟新會議日同一場的升級緊接著跑（不然那場要等全部升級完才能寫進索引）
     new_meets = {o[0] for o in out if not o[4]}
     out.sort(key=lambda o: (o[4] and o[0] not in new_meets, o[4], o[1], o[0]))
     return out, skipped
 
 
+PAR = int(os.environ.get("ASR_LLM_PAR", "3"))   # 同一天的片同時跑幾個 claude -p（infra 2026-12-17 同意最多 3；每個約 150MB）
+RATE_LIMIT = re.compile(r"429|rate.?limit|overloaded|usage limit|too many requests", re.I)
+
+
 def run_chunks(d, deadline):
-    """每片一次 claude -p，一次一個。回傳 (失敗片數, 是否因時間上限停下)。
-    逐字稿是外部內容：--tools "" 不給任何工具（不能跑指令、讀寫檔），只讀 stdin、輸出文字。"""
+    """每片一次 claude -p，同時最多 PAR 個。回傳 (失敗片數, 是否因時間上限／降速停下)。
+    逐字稿是外部內容：--tools "" 不給任何工具（不能跑指令、讀寫檔），只讀 stdin、輸出文字。
+    Anthropic 那端回 429／overloaded／額度用完：那片不馬上重試，這一輪之後降成一次一個，並等 2 分鐘才開下一片。"""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
     prompt = os.path.join(d, "prompt.md")
     fn_fails = os.path.join(d, "fails.json")
     fails_n = json.load(open(fn_fails)) if os.path.exists(fn_fails) else {}
-    fails = 0
+    todo = []
     for chunk in sorted(glob.glob(os.path.join(d, "chunk-*.txt"))):
         k = re.search(r"chunk-(\d+)", chunk).group(1)
-        out = os.path.join(d, f"out-{k}.json")
-        if os.path.exists(out):
+        if os.path.exists(os.path.join(d, f"out-{k}.json")):
             continue
         if fails_n.get(k, 0) >= MAX_FAILS:
             log(f"  片 {k} 已失敗 {fails_n[k]} 次，不再試")   # 之前已通知過，不算這一輪的失敗，免得每 3 小時通知一次
             continue
-        if time.time() > deadline:
-            return fails, True
-        if slowdown and slowdown.active():
-            SLOWED.append(k)
-            return fails, True
+        todo.append((k, chunk))
+    lock = threading.Lock()
+    st = {"par": PAR, "until": 0.0, "stop": None}
+
+    def work(k, chunk):
+        out = os.path.join(d, f"out-{k}.json")
         for attempt in (1, 2):
             t0 = time.time()
             p = None
@@ -243,11 +278,17 @@ def run_chunks(d, deadline):
                     raise ValueError(str(r.get("result"))[:200])
                 arr = extract_json(r.get("result") or "")
             except Exception as e:
-                LAST_ERR[:] = [f"{os.path.relpath(d, asr_llm.OUT_DIR)} 片 {k}：{str(e)[:300]} {((p.stderr or '') if p else '')[:200]}"]
-                log(f"  片 {k} 第 {attempt} 次失敗：{str(e)[:300]}")
-                fails_n[k] = fails_n.get(k, 0) + 1
-                json.dump(fails_n, open(fn_fails, "w"))
-                if fails_n[k] >= MAX_FAILS:
+                err = f"{str(e)[:300]} {((p.stderr or '') if p else '')[:200]}"
+                limited = bool(RATE_LIMIT.search(err + " " + ((p.stdout or "")[:500] if p else "")))
+                with lock:
+                    LAST_ERR[:] = [f"{os.path.relpath(d, asr_llm.OUT_DIR)} 片 {k}：{err}"]
+                    log(f"  片 {k} 第 {attempt} 次失敗：{str(e)[:300]}" + ("（限流，降成一次一個、等 2 分鐘）" if limited else ""))
+                    fails_n[k] = fails_n.get(k, 0) + 1
+                    json.dump(fails_n, open(fn_fails, "w"))
+                    if limited:
+                        st["par"] = 1
+                        st["until"] = time.time() + 120
+                if limited or fails_n[k] >= MAX_FAILS:
                     break
                 continue
             json.dump(arr, open(out, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
@@ -255,12 +296,36 @@ def run_chunks(d, deadline):
             rec = {"time": datetime.datetime.now(TZ).isoformat(timespec="seconds"), "dir": os.path.relpath(d, asr_llm.OUT_DIR),
                    "chunk": k, "sec": round(time.time() - t0), "usage": u, "cost_usd": r.get("total_cost_usd"),
                    "model": list((r.get("modelUsage") or {}).keys())}
-            open(USAGE_LOG, "a", encoding="utf-8").write(json.dumps(rec, ensure_ascii=False) + "\n")
-            log(f"  片 {k}：{len(arr)} 段 {rec['sec']}s 輸出 {u.get('output_tokens')} tokens")
+            with lock:
+                open(USAGE_LOG, "a", encoding="utf-8").write(json.dumps(rec, ensure_ascii=False) + "\n")
+                log(f"  片 {k}：{len(arr)} 段 {rec['sec']}s 輸出 {u.get('output_tokens')} tokens")
             break
-        if not os.path.exists(out):
-            fails += 1
-    return fails, False
+        return os.path.exists(out)
+
+    fails, i, running = 0, 0, set()
+    with ThreadPoolExecutor(max_workers=max(1, PAR)) as ex:
+        while i < len(todo) or running:
+            while i < len(todo) and len(running) < st["par"] and not st["stop"] and time.time() >= st["until"]:
+                if time.time() > deadline:
+                    st["stop"] = "time"
+                    break
+                if slowdown and slowdown.active():
+                    SLOWED.append(todo[i][0])
+                    st["stop"] = "slow"
+                    break
+                running.add(ex.submit(work, *todo[i]))
+                i += 1
+            if not running:
+                if st["stop"]:
+                    break
+                time.sleep(5)          # 限流退避中
+                continue
+            done, _ = wait(running, timeout=5, return_when=FIRST_COMPLETED)
+            for f in done:
+                running.discard(f)
+                if not f.result():
+                    fails += 1
+    return fails, bool(st["stop"]) and i < len(todo)
 
 
 def extract_json(txt):
@@ -282,7 +347,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("meets", nargs="*", help="只跑這些會議代碼")
     ap.add_argument("--days", type=int, default=30)
-    ap.add_argument("--grace", type=int, default=60, help="最後一支影片結束後等幾分鐘才算整天完成")
+    ap.add_argument("--grace", type=int, default=0, help="最後一支影片結束後等幾分鐘才算整天完成")
     ap.add_argument("--version", default=None, help="指定版本（預設每場會議自己決定，見檔頭）")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--max-minutes", type=int, default=90, help="這一輪最多跑多久（到了就不開新的片，下一輪接著做）")
