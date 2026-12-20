@@ -1521,6 +1521,36 @@ class BillParser
         return $values;
     }
 
+    /**
+     * 對照表標題只有「條文對照表」沒寫法律名稱時（審查報告常見，例：203110273280000），
+     * 議案名稱只提到一部法律就用那部法律；提到好幾部（一份報告審好幾部法）不猜，維持 null。
+     */
+    public static function fillTableLawFromBillName($values)
+    {
+        if (!($values->{'對照表'} ?? false) or !($values->{'議案名稱'} ?? false)) {
+            return $values;
+        }
+        $law_ids = null;
+        foreach ($values->{'對照表'} as $diff) {
+            if ($diff->law_id ?? false) {
+                continue;
+            }
+            if (self::parseLaws("「{$diff->title}」", $title_names, $values->first_time ?? null)) {
+                continue;
+            }
+            if (is_null($law_ids)) {
+                $law_ids = self::parseLaws($values->{'議案名稱'}, $bill_names, $values->first_time ?? null);
+                $bill_names = array_values(array_unique($bill_names));
+            }
+            if (count($law_ids) != 1 or count($bill_names) != 1) {
+                continue;
+            }
+            $diff->law_id = $law_ids[0];
+            $diff->law_name = $bill_names[0];
+        }
+        return $values;
+    }
+
     public static function linkToLawContent($data)
     {
         $tables = $data->{'對照表'} ?? false;
@@ -1533,6 +1563,9 @@ class BillParser
         $changed = false;
         foreach ($tables as $table_idx => $table) {
             $law_id = BillParser::parseLaws("「{$table->title}」", $names, $data->first_time);
+            if (!$law_id and ($table->law_id ?? false)) {
+                $law_id = [$table->law_id];  // fillTableLawFromBillName 從議案名稱補的
+            }
             if (!$law_id) {
                 if (getenv('LOG_RESULT')) {
                     file_put_contents(__DIR__ . '/cache/log-' . getenv('LOG_RESULT'), json_encode([

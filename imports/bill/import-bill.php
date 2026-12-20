@@ -175,6 +175,7 @@ foreach ($list as $idx => $v) {
                 $values->{$k} = $docdata->{$k};
             }
         }
+        $values = BillParser::fillTableLawFromBillName($values);
         $values = BillParser::linkProposalBills($values);
         $values = BillParser::linkToLawContent($values);
         break;
