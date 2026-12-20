@@ -200,7 +200,9 @@ class BillParser
             }
         }
 
-        if (preg_match('#click="handleClick\(&\#39;(.*)&\#39;,&\#39;(.*)&\#39;\)"\s+class="[^"]*" title="([^"]*)"#', $content, $matches)) {
+        // 「審查報告 發文附件」按鈕：點了才用 getDpaperList 取附件網址。2026 年 4 月底起議事網在參數後面多了 $event、
+        // 屬性改成 v-on:click.prevent 並換行，原本的寫法比對不到，之後的審查報告都沒抓到附件
+        if (preg_match('#handleClick\(&\#39;(\d+)&\#39;,\s*&\#39;(\d+)&\#39;[^)]*\)"[^>]*?title="([^"]*)"#', $content, $matches)) {
             $billNo = $matches[1];
             $docuNo = $matches[2];
             $doc_title = $matches[3];
@@ -213,10 +215,14 @@ class BillParser
                 // ipv4
                 curl_setopt($curl, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
                 $content = curl_exec($curl);
-                file_put_contents($target, $content);
+                sleep(1);   // 一次補很多議案時不要連續打議事網
+                // 失敗（被擋、逾時）不要存，不然之後永遠讀到空的
+                if ($content and is_object(json_decode($content))) {
+                    file_put_contents($target, $content);
+                }
             }
 
-            if ($doc_title == '審查報告 發文附件') {
+            if ($doc_title == '審查報告 發文附件' and file_exists($target)) {
                 $doc_obj = json_decode(file_get_contents($target));
                 // 如果另外有審查報告，那就把原先的審查報告移除
                 $obj->{'相關附件'} = array_values(array_filter($obj->{'相關附件'}, function($f) {
@@ -224,7 +230,7 @@ class BillParser
                 }));
 
                 foreach ($doc_obj as $type => $urls) {
-                    foreach (explode(',', $urls) as $idx => $url) {
+                    foreach (array_values(array_filter(explode(',', (string)$urls))) as $idx => $url) {
                         $f = new StdClass;
                         $f->{'名稱'} = "關係文書(含審查報告)" . strtoupper($type) . ($idx + 1);
                         $f->{'網址'} = $url;
