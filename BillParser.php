@@ -436,7 +436,7 @@ class BillParser
             }
 
             // 如果是最上面的院組號表格就跳過
-            $title = trim($table_dom->getElementsByTagName('td')->item(0)->nodeValue);
+            $title = self::tableTitle($table_dom->getElementsByTagName('td')->item(0)->nodeValue);
             $title = str_replace('　', '', $title);
             if ($p_dom = $table_dom->getElementsByTagName('p')->item(0)) {
                 if ($p_dom->getAttribute('class') == '院總號') {
@@ -537,6 +537,17 @@ class BillParser
         return $record;
     }
 
+    /**
+     * 對照表標題格的文字。tika 有時會把下一列的欄位名稱（例如「現行條文」）塞進標題格，
+     * 變成「條文對照表 現行條文」，標題就對不到「…條文對照表」整張表被跳過
+     * （203110273290000 公教人員保險法審查報告），所以去掉標題後面多出來的欄位名稱。
+     */
+    public static function tableTitle($text)
+    {
+        $title = trim($text);
+        return preg_replace('#\s+(審查會通過條文|再修正條文|修正條文|增訂條文|現行條文|說明)$#u', '', $title);
+    }
+
     public static function getDiffTableFromTrs($tr_doms, $doc, $billNo, $date)
     {
         if (in_array($billNo, [
@@ -559,7 +570,7 @@ class BillParser
             $td_doms = $tr_dom->getElementsByTagName('td');
 
             if ($td_doms->length == 1) {
-                $title = trim($td_doms->item(0)->nodeValue);
+                $title = self::tableTitle($td_doms->item(0)->nodeValue);
                 if (!is_null($diff) and !is_null($diff->{'立法種類'})) {
                     yield $diff;
                 }
