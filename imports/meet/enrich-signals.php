@@ -65,7 +65,42 @@ error_log(sprintf('enrich-signals: %d meets (%s)', count($meet_ids), $all ? 'all
 
 $now = date('c');
 $updated = 0;
+$failed = 0;
 foreach (array_chunk($meet_ids, $batch) as $ids) {
+    // 全量回填時每批之間看負載：load1 超過 25 就等，降到 20 以下再繼續
+    if ($all and sys_getloadavg()[0] > 25) {
+        error_log('enrich-signals: load1 > 25，暫停');
+        while (sys_getloadavg()[0] >= 20) {
+            sleep(60);
+        }
+    }
+    for ($try = 0; ; $try ++) {
+        try {
+            $before = Elastic::$_bulk_errors;
+            enrichBatch($ids, $batch, $now);
+            if (Elastic::$_bulk_errors == $before) {
+                $updated += count($ids);
+                break;
+            }
+            $msg = 'bulk 有 ' . (Elastic::$_bulk_errors - $before) . ' 筆失敗';
+        } catch (Exception $e) {
+            $msg = mb_strimwidth($e->getMessage(), 0, 200);
+        }
+        Elastic::$_db_bulk_pool = [];
+        if ($try >= 3) {
+            error_log("enrich-signals: 放棄這批 " . count($ids) . " 場：{$msg}");
+            $failed += count($ids);
+            break;
+        }
+        // ES 429／rejected 等：退避後重試整批
+        error_log("enrich-signals: {$msg}，" . (30 * ($try + 1)) . ' 秒後重試');
+        sleep(30 * ($try + 1));
+    }
+}
+error_log("enrich-signals: updated {$updated} meets, failed {$failed}");
+
+function enrichBatch(array $ids, $batch, $now)
+{
     $signals = [];
     foreach ($ids as $id) {
         $signals[$id] = [
@@ -154,11 +189,9 @@ foreach (array_chunk($meet_ids, $batch) as $ids) {
     // 3. 寫回 meet（update，不動其他欄位）
     foreach ($signals as $mid => $sig) {
         Elastic::dbBulkInsert('meet', $mid, ['signals' => $sig]);
-        $updated ++;
     }
     Elastic::dbBulkCommit();
 }
-error_log("enrich-signals: updated {$updated} meets");
 
 /**
  * 議事錄「時間」欄裡的日期。後面的日子常省略年，例：
