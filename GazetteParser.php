@@ -1286,69 +1286,40 @@ class GazetteParser
             }
 
             $doc_file = __DIR__ . '/imports/gazette/agenda-doc/' . $filename;
-            if (file_exists($doc_file) and filesize($doc_file) < 1000) {
-                $doc_content = file_get_contents($doc_file);
-                if (strpos($doc_content, 'upstream connect error') !== false or
-                    strpos($doc_content, 'Failed to convert') !== false or
-                    strpos($doc_content, '503 Service Unavailable') !== false or
-                    strpos($doc_content, '502 Bad Gateway') !== false) {
-                    unlink($doc_file);
-                }
+            // 之前下載到的是錯誤回應（例：立法院限流的「Too Many Requests」17 bytes）不是 doc：刪掉重抓
+            if (file_exists($doc_file) and self::isBadDoc($doc_file)) {
+                error_log("doc 是錯誤回應，刪掉重抓: " . $doc_file);
+                unlink($doc_file);
             }
             if (!file_exists($doc_file)) {
                 system(sprintf("curl -4 --user-agent %s -o %s %s",
                     escapeshellarg('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/58.0.3029.110 Safari/537.3'),
-                    escapeshellarg(__DIR__ . '/tmp.doc'),
+                    escapeshellarg(sys_get_temp_dir() . '/gazette-tmp.doc'),
                     escapeshellarg($url)), $ret);
                 if ($ret) {
                     throw new Exception("下載失敗: " . $url);
                 }
-                $downloaded = file_get_contents(__DIR__ . '/tmp.doc');
-                if (strlen($downloaded) < 1000 and (
-                    strpos($downloaded, 'upstream connect error') !== false or
-                    strpos($downloaded, 'Failed to convert') !== false or
-                    strpos($downloaded, '503 Service Unavailable') !== false or
-                    strpos($downloaded, '502 Bad Gateway') !== false)) {
-                    unlink(__DIR__ . '/tmp.doc');
+                $downloaded = file_get_contents(sys_get_temp_dir() . '/gazette-tmp.doc');
+                if (self::isBadDoc(sys_get_temp_dir() . '/gazette-tmp.doc')) {
+                    unlink(sys_get_temp_dir() . '/gazette-tmp.doc');
                     throw new Exception("doc 下載失敗（連線錯誤）: " . $url . ": " . $downloaded);
                 }
-                copy(__DIR__ . '/tmp.doc', $doc_file);
-                unlink(__DIR__ . '/tmp.doc');
+                copy(sys_get_temp_dir() . '/gazette-tmp.doc', $doc_file);
+                unlink(sys_get_temp_dir() . '/gazette-tmp.doc');
             }
 
             $txt_file = __DIR__ . '/imports/gazette/agenda-txt/' . $filename;
-            if (file_exists($txt_file) and filesize($txt_file) < 1000) {
-                $txt_content = file_get_contents($txt_file);
-                if (strpos($txt_content, '503 Service Unavailable') !== false or
-                    strpos($txt_content, 'upstream connect error') !== false or
-                    strpos($txt_content, 'Failed to convert') !== false) {
-                    unlink($txt_file);
-                }
+            // 之前存下的是 Tika／Cloudflare 的錯誤回應（Too Many Requests、error code: 524…）：刪掉重轉
+            if (file_exists($txt_file) and filesize($txt_file) < 5000 and self::isErrorText(file_get_contents($txt_file))) {
+                error_log("txt 是錯誤回應，刪掉重轉: " . $txt_file);
+                unlink($txt_file);
             }
             if (!file_exists($txt_file) or filesize($txt_file) < 10) {
                 error_log("轉檔: " . $txt_file);
-                $tika_http_code_file = __DIR__ . '/tmp.tika_code';
-                $cmd = sprintf("env https_proxy= curl -s -o %s -w '%%{http_code}' -T %s -H %s -H 'Accept: text/plain' https://tika.api.openfun.dev/tika > %s",
-                    escapeshellarg(__DIR__ . '/tmp.txt'),
-                    escapeshellarg($doc_file),
-                    escapeshellarg('X-Api-Key: ' . getenv('OPENFUN_API_KEY')),
-                    escapeshellarg($tika_http_code_file));
-                system($cmd, $ret);
-                $tika_http_code = intval(@file_get_contents($tika_http_code_file));
-                @unlink($tika_http_code_file);
-                if ($ret) {
-                    throw new Exception("tika curl 失敗 (exit $ret): " . $doc_file);
-                }
-                $tmp_content = file_get_contents(__DIR__ . '/tmp.txt');
-                $tika_is_transient = (
-                    strpos($tmp_content, 'upstream connect error') !== false ||
-                    strpos($tmp_content, '503 Service Unavailable') !== false ||
-                    strpos($tmp_content, '502 Bad Gateway') !== false
-                );
+                [$tika_http_code, $tmp_content] = self::tikaPlainText($doc_file);
                 if ($tika_http_code == 422) {
                     // doc 無法解析（OLE2 Can't read SAT 等）。本機留的可能是立法院換檔前的舊檔
                     // （下載過就不會再抓），先刪掉重新下載一次；重抓後還是 422 才算源頭損壞
-                    unlink(__DIR__ . '/tmp.txt');
                     static $redownloaded = [];
                     if (!isset($redownloaded[$filename])) {
                         $redownloaded[$filename] = true;
@@ -1358,19 +1329,75 @@ class GazetteParser
                     }
                     throw new Exception("tika 轉檔失敗（doc 損壞 HTTP 422，已重新下載）: " . $doc_file);
                 }
-                if (strlen($tmp_content) < 10 || $tika_is_transient) {
-                    // tika server 暫時性故障，重試（不刪 doc）
-                    unlink(__DIR__ . '/tmp.txt');
-                    if ($retry > 2) {
-                        throw new Exception("tika 轉檔失敗（server 不穩，已重試 $retry 次）: " . $doc_file . ": " . substr($tmp_content, 0, 100));
+                if ($tika_http_code == 413) {
+                    // doc 太大（上百 MB，多半是內嵌圖片）送不進 tika：改送 docx，再不行送同一份的 tikahtml 轉純文字
+                    $docx = __DIR__ . '/imports/gazette/agenda-docx/' . $filename;
+                    $tikahtml = __DIR__ . '/imports/gazette/agenda-tikahtml/' . $filename . '.html';
+                    foreach ([$docx, $tikahtml] as $alt) {
+                        if (!file_exists($alt) or filesize($alt) < 1000 or ($alt === $docx and file_get_contents($alt, false, null, 0, 2) !== 'PK')) {
+                            continue;
+                        }
+                        error_log("tika 413（doc 太大），改用 " . basename(dirname($alt)) . ": " . $doc_file);
+                        [$tika_http_code, $tmp_content] = self::tikaPlainText($alt);
+                        if ($tika_http_code == 200 and strlen($tmp_content) >= 10 and !self::isErrorText($tmp_content)) {
+                            break;
+                        }
                     }
-                    sleep(10);
+                }
+                if ($tika_http_code != 200 or strlen($tmp_content) < 10 or self::isErrorText($tmp_content)) {
+                    // 限流（429）、逾時（524）、server 不穩（5xx）：等一下重試，不存檔
+                    if ($retry > 2) {
+                        throw new Exception("tika 轉檔失敗（HTTP {$tika_http_code}，已重試 $retry 次）: " . $doc_file . ": " . substr($tmp_content, 0, 100));
+                    }
+                    error_log("tika HTTP {$tika_http_code}，" . (20 * ($retry + 1)) . " 秒後重試: " . substr(trim($tmp_content), 0, 60));
+                    sleep(20 * ($retry + 1));
                     return self::getAgendaDocHTMLs($agenda, $retry + 1);
                 }
-                copy(__DIR__ . '/tmp.txt', $txt_file);
-                unlink(__DIR__ . '/tmp.txt');
+                file_put_contents($txt_file . '.tmp', $tmp_content);
+                rename($txt_file . '.tmp', $txt_file);
             }
         }
+    }
+
+    /** 送 tika 轉純文字：[HTTP 狀態碼, 內容]（不存檔，由呼叫端判斷） */
+    public static function tikaPlainText($file)
+    {
+        $tmp = sys_get_temp_dir() . '/gazette-tika.txt';
+        $code_file = sys_get_temp_dir() . '/gazette-tika.code';
+        $cmd = sprintf("env https_proxy= curl -s -o %s -w '%%{http_code}' -T %s -H %s -H 'Accept: text/plain' https://tika.api.openfun.dev/tika > %s",
+            escapeshellarg($tmp),
+            escapeshellarg($file),
+            escapeshellarg('X-Api-Key: ' . getenv('OPENFUN_API_KEY')),
+            escapeshellarg($code_file));
+        system($cmd, $ret);
+        $code = intval(@file_get_contents($code_file));
+        @unlink($code_file);
+        $content = file_exists($tmp) ? file_get_contents($tmp) : '';
+        @unlink($tmp);
+        if ($ret) {
+            throw new Exception("tika curl 失敗 (exit $ret): " . $file);
+        }
+        return [$code, $content];
+    }
+
+    /** 轉檔服務、Cloudflare、proxy 的錯誤回應（不是公報全文）；只看短的內容 */
+    public static function isErrorText($content)
+    {
+        if (strlen($content) > 5000) {
+            return false;
+        }
+        return (bool)preg_match('#Too Many Requests|error code: \d+|upstream (connect error|request timeout)|Proxy Error|Request Entity Too Large|Service Unavailable|Bad Gateway|Gateway Time-?out|Failed to convert|^\s*<(!DOCTYPE|html)#i', $content);
+    }
+
+    /** 下載到的不是 doc／docx（太小、開頭不是 OLE2 或 zip 的檔頭）：多半是限流或錯誤頁 */
+    public static function isBadDoc($file)
+    {
+        clearstatcache();
+        if (!file_exists($file) or filesize($file) >= 1000) {
+            return false;
+        }
+        $head = file_get_contents($file, false, null, 0, 4);
+        return $head !== "\xD0\xCF\x11\xE0" and substr($head, 0, 2) !== 'PK';
     }
 
     public static function getSpeechFromGazette($txtfile)

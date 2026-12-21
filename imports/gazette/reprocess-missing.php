@@ -1,13 +1,20 @@
 <?php
-// 補跑指定屆期缺少轉檔的 gazette-agenda 文件
+// 補跑指定屆期缺少轉檔的 gazette-agenda 文件（agenda-html、agenda-tikahtml、agenda-txt）
 // 用法：php reprocess-missing.php
 //       prefix=113 php reprocess-missing.php   # 指定屆期前綴
+//       only_ids=1157404_00008,1147101_00002 php reprocess-missing.php   # 只處理指定文件（不看 prefix）
+// agenda-txt 缺檔、或內容是轉檔服務的錯誤回應（Too Many Requests、error code: 524…）也會重轉；
+// doc 本身是錯誤回應（不是 OLE2／zip 檔頭）會重新下載
 
 include(__DIR__ . '/../../init.inc.php');
 
 $prefix = getenv('prefix') ?: '115';
 
-$docfiles = glob(__DIR__ . "/docfile/LCIDC01_{$prefix}*.doc");
+$only_ids = array_filter(explode(',', getenv('only_ids') ?: ''));
+$docfiles = $only_ids
+    ? array_map(fn($id) => __DIR__ . "/docfile/LCIDC01_{$id}.doc", $only_ids)
+    : glob(__DIR__ . "/docfile/LCIDC01_{$prefix}*.doc");
+$done_txt = 0;
 $total = count($docfiles);
 $done_tika = 0;
 $done_html = 0;
@@ -20,8 +27,39 @@ foreach ($docfiles as $idx => $docfilepath) {
     $htmlpath    = __DIR__ . "/agenda-html/{$docfilename}.html";
     $docxpath    = __DIR__ . "/agenda-docx/{$docfilename}";
 
+    $txtpath     = __DIR__ . "/agenda-txt/{$docfilename}";
+
+    // doc 是錯誤回應（限流等）：先重新下載，後面的轉檔才有東西可轉
+    $need_doc = !file_exists($docfilepath) || GazetteParser::isBadDoc($docfilepath);
+    $need_txt = !file_exists($txtpath) || filesize($txtpath) < 10
+        || (filesize($txtpath) < 5000 && GazetteParser::isErrorText(file_get_contents($txtpath)));
     $need_tika = !file_exists($tikapath) || filesize($tikapath) < 1000;
     $need_html = !file_exists($htmlpath) || filesize($htmlpath) == 0;
+
+    if ($need_doc || $need_txt) {
+        // 下載 doc（需要時）與轉 agenda-txt：GazetteParser::getAgendaDocHTMLs 處理重試、doc 太大改用 docx／tikahtml
+        error_log(sprintf("[%d/%d] %s (doc=%s txt=%s)", $idx + 1, $total, $docfilename, $need_doc ? '壞' : 'ok', $need_txt ? '缺' : 'ok'));
+        if (!preg_match('#^LCIDC01_(\d{3})(\d+)(\d{2})_\d+\.doc$#', $docfilename, $m)) {
+            error_log("  檔名看不懂，略過");
+            $fail++;
+            continue;
+        }
+        $agenda = (object)['docUrls' => [sprintf('https://ppg.ly.gov.tw/ppg/download/communique1/work/%d/%d/%s', $m[1], $m[2], $docfilename)]];
+        try {
+            GazetteParser::getAgendaDocHTMLs($agenda);
+            clearstatcache();
+            if (file_exists($txtpath) && filesize($txtpath) >= 10) {
+                error_log("  txt ok（" . filesize($txtpath) . " bytes）");
+                $done_txt++;
+            }
+        } catch (Exception $e) {
+            error_log("  txt 失敗: " . $e->getMessage());
+            $fail++;
+        }
+        sleep(2);   // 不要連續打 tika
+        clearstatcache();
+        $need_tika = !file_exists($tikapath) || filesize($tikapath) < 1000;
+    }
 
     if (!$need_tika && !$need_html) {
         $skip++;
@@ -78,5 +116,5 @@ foreach ($docfiles as $idx => $docfilepath) {
     }
 }
 
-error_log(sprintf("完成：tika 補轉 %d，html 補轉 %d，跳過 %d，失敗 %d（共 %d 個）",
-    $done_tika, $done_html, $skip, $fail, $total));
+error_log(sprintf("完成：txt 補轉 %d，tika 補轉 %d，html 補轉 %d，跳過 %d，失敗 %d（共 %d 個）",
+    $done_txt, $done_tika, $done_html, $skip, $fail, $total));
