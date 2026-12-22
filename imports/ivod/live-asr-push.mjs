@@ -94,11 +94,18 @@ function pollProvisional() {
 // token 約 5 小時過期，每 3 小時重取；m3u8 本身 CORS 開放，網頁用 hls.js 直接播。推到 meta.streams，跟官方 IVOD 給一般觀眾的網址一樣
 const streams = {};
 const streamAt = {};
+// 直播中的場次（錄音檔 3 分鐘內還有更新），給網頁預設開這一場
+let live = [];
 async function refreshStreams() {
   const liveDir = `/srv/data-20t-1/user/open-forest/pure-tw.gov.ly.ivod-最新實況/${today()}`;
   if (!fs.existsSync(liveDir)) return;
   let changed = false;
+  const nowLive = [];
   for (const k of fs.readdirSync(liveDir)) {
+    const dir = path.join(liveDir, k);
+    try {
+      if (fs.statSync(dir).isDirectory() && Date.now() - fs.statSync(dir).mtimeMs < 180e3) nowLive.push(k);
+    } catch (e) {}
     if (streamAt[k] && Date.now() - streamAt[k] < 3 * 3600e3) continue;
     let meta;
     try { meta = JSON.parse(fs.readFileSync(path.join(liveDir, k, 'meta.json'), 'utf8')); } catch (e) { continue; }
@@ -111,7 +118,8 @@ async function refreshStreams() {
       if (m) { streams[k] = m[0].replace(/&amp;/g, '&'); changed = true; log('取得直播網址', k); }
     } catch (e) { log('取直播網址失敗', k, e.message); streamAt[k] = Date.now() - 3 * 3600e3 + 120e3; }
   }
-  if (changed && joined) ws.send(JSON.stringify({ type: 'set-meta', meta: { streams } }));
+  if (nowLive.join() !== live.join()) { live = nowLive; changed = true; log('直播中', live.join(' ') || '（無）'); }
+  if (changed && joined) ws.send(JSON.stringify({ type: 'set-meta', meta: { streams, live } }));
 }
 
 function poll() {
@@ -147,7 +155,7 @@ function connect() {
     const msg = JSON.parse(ev.data);
     if (msg.type === 'joined') {
       joined = true;
-      if (Object.keys(streams).length) ws.send(JSON.stringify({ type: 'set-meta', meta: { streams } }));
+      if (Object.keys(streams).length) ws.send(JSON.stringify({ type: 'set-meta', meta: { streams, live } }));
       log(`已加入 room ${ROOM}，歷史 ${msg.history.length} 則`);
       if (first) {
         first = false;
