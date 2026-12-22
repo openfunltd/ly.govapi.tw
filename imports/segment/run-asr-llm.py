@@ -119,7 +119,9 @@ def gazette_meets():
         c = cache.get(key)
         if not c or c[0] != mt:
             try:
-                meets = json.load(open(fn, encoding="utf-8")).get("meets") or []
+                st = json.load(open(fn, encoding="utf-8"))
+                # 匯入時判定「沒有發言」的文件（例：黨團協商的協商主題附件）不是逐字稿，不算有公報
+                meets = [] if st.get("error") else (st.get("meets") or [])
             except Exception:
                 continue
             c = cache[key] = [mt, meets]
