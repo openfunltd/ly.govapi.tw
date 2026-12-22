@@ -46,6 +46,12 @@ define('SEG_SECONDS', 4);   // 直播 HLS 每段 4 秒
 // 下一次從這句開頭重轉，換成完整的版本。落後超過 STREAM_MAX_LAG 秒就照一般切法追進度
 define('STREAM', (bool)getenv('LIVE_ASR_STREAM'));
 define('STREAM_STEP', 4);
+// 佇列裡有別人的 job（我們這段排隊超過 STREAM_BUSY_WAIT 秒）就把送件間隔拉長成 STREAM_BUSY_STEP，排隊降回 1 秒內再恢復
+define('STREAM_BUSY_STEP', 15);
+define('STREAM_BUSY_WAIT', 3);
+$stream_step = STREAM_STEP;
+// LIVE_ASR_SKIP=N：落後超過 N 秒就跳過中間、直接從最新 N 秒開始轉（看即時用；跳過的部分等 Full 上架再轉）
+$skip_lag = intval(getenv('LIVE_ASR_SKIP') ?: 0);
 define('STREAM_MAX_LAG', 60);
 define('STREAM_FORCE', 30);   // 一句話講超過這麼久（只有一句、整段都還在講）就直接定案，不然確定位置一直不前進
 const BIG_MAX = 300;   // 落後很多（剛啟動、asr-tool 卡住後）就一次送大段，最長約 5 分鐘：job 少、pyannote 分群與聲紋比對也比較準
@@ -267,9 +273,14 @@ while (!$shutdown) {
         $end = end($files);
         $avail = $end[1] + $end[2] - $files[0][1];
         $idle = time() - (@filemtime($end[0]) ?: time());
+        if ($skip_lag and !$dry and $avail - $r['cursor'] > $skip_lag + 60) {
+            $to = $avail - $skip_lag;
+            logmsg(sprintf('%s 落後 %.0f 秒，跳過第 %.0f～%.0f 秒，從最新 %d 秒開始轉', $key, $avail - $r['cursor'], $r['cursor'], $to, $skip_lag));
+            $r['cursor'] = $rooms[$key]['cursor'] = $to;
+        }
         $final = $dry || $idle > ROOM_END_IDLE;
         $need = (STREAM and !$final) ? STREAM_STEP : ($final ? 1 : CUT_MIN);
-        if (STREAM and !$final and $avail - $r['cursor'] < STREAM_MAX_LAG and $avail - ($r['sent_until'] ?? 0) < STREAM_STEP) {
+        if (STREAM and !$final and $avail - $r['cursor'] < STREAM_MAX_LAG and $avail - ($r['sent_until'] ?? 0) < $stream_step) {
             continue;   // 暫定字模式：上次送到現在還沒多一段新音訊
         }
         if ($avail - $r['cursor'] < $need) {
@@ -311,23 +322,30 @@ while (!$shutdown) {
         if ($dry) {
             $rec['lag'] = round($lag, 1);
         } else {
-            system('bash -c "source /srv/config/slowdown-lib/slowdown.sh; slowdown_wait"');
+            if (!getenv('LIVE_ASR_NO_SLOWDOWN')) {   // 展示時可設 LIVE_ASR_NO_SLOWDOWN=1 不理全站降速（load1 > 25 仍暫停）
+                system('bash -c "source /srv/config/slowdown-lib/slowdown.sh; slowdown_wait"');
+            }
             while (sys_getloadavg()[0] > 25 and !$shutdown) {
                 sleep(60);
             }
             $name = sprintf('live-asr-%s-%s-%d.wav', $r['ymd'], $key, $r['cursor'] * 1000);
             system(sprintf('nice ffmpeg -nostdin -loglevel error -threads 2 -t %.3f -i %s -c copy -y %s', $cut, escapeshellarg($wav), escapeshellarg("{$asr_input_dir}/{$name}")));
+            $sent = $cut;
             $t_submit = microtime(true);
             [$code, $job] = asr('POST', '/jobs', ['tool' => 'pipeline', 'input' => "local:{$name}",
                 'params' => ['language' => 'zh', 'model_id' => 'medium', 'return_embeddings' => true]]);
             $res = null;
             $t_start = null;
+            $stages = [];   // 各階段（pyannote、whisper…）第一次看到的時間，算各自花多久
             if (!empty($job->job_id)) {
                 while (!$shutdown) {
                     usleep((STREAM or CUT_MAX < 30) ? 300000 : 2000000);
                     [$code, $res] = asr('GET', "/jobs/{$job->job_id}");
                     if (!$res) {
                         continue;
+                    }
+                    if (!empty($res->stage) and !isset($stages[$res->stage])) {
+                        $stages[$res->stage] = microtime(true);
                     }
                     if ($res->status === 'processing' and !$t_start) {
                         $t_start = microtime(true);
@@ -395,7 +413,9 @@ while (!$shutdown) {
                 $rooms[$key]['sent_until'] = $win_end;
             }
             $rec += ['segments' => $segs, 'speakers' => $speakers, 'submitted_at' => date('c', (int)$t_submit),
-                'wait' => round(($t_start ?: $t_done) - $t_submit, 1), 'proc' => round($t_done - ($t_start ?: $t_submit), 1)];
+                'wait' => round(($t_start ?: $t_done) - $t_submit, 1), 'proc' => round($t_done - ($t_start ?: $t_submit), 1),
+                'job' => $job->job_id ?? null, 'sent_seconds' => round($sent, 1),
+                'stages' => array_map(fn($t) => round($t - $t_submit, 1), $stages) + ['done' => round($t_done - $t_submit, 1)]];
         }
         @mkdir($r['out'], 0775, true);
         if (!file_exists("{$r['out']}/meta.json")) {
@@ -408,6 +428,15 @@ while (!$shutdown) {
         if (!$dry) {
             file_put_contents("{$r['out']}/state.json", json_encode(['cursor' => $rooms[$key]['cursor']]));
             logmsg(sprintf('%s %s～%s 落後 %.0f 秒，排隊 %.1f 秒，處理 %.1f 秒，%d 句%s', $key, substr($rec['start'], 11, 8), substr($rec['end'], 11, 8), $lag, $rec['wait'], $rec['proc'], count($rec['segments']), $stream ? ($prov ? '＋暫定 1 句' : '') : ''));
+        }
+        if ($stream and !$dry and isset($rec['wait'])) {
+            if ($rec['wait'] > STREAM_BUSY_WAIT and $stream_step != STREAM_BUSY_STEP) {
+                $stream_step = STREAM_BUSY_STEP;
+                logmsg('asr-tool 佇列有其他 job，送件間隔改成 ' . STREAM_BUSY_STEP . ' 秒');
+            } elseif ($rec['wait'] < 1 and $stream_step != STREAM_STEP) {
+                $stream_step = STREAM_STEP;
+                logmsg('asr-tool 佇列已清空，送件間隔恢復 ' . STREAM_STEP . ' 秒');
+            }
         }
         $did = true;
         break;   // 一次一段，回頭重新挑落後最多的那場
