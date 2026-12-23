@@ -219,7 +219,11 @@ def upsert_to_es(cfg, doc_id, label, person_name, new_clips, total_count, dry_ru
         print(f'  [dry] {doc_id}: +{added} clips, recent={len(recent)}, count={count}')
         return added
 
-    r = requests.put(url, auth=auth, json=doc, timeout=10)
+    for k in range(6):                          # ES 429（太忙）就退避重試
+        r = requests.put(url, auth=auth, json=doc, timeout=10)
+        if r.status_code != 429:
+            break
+        import time; time.sleep(5 * 2 ** k)
     if r.status_code not in (200, 201):
         print(f'  ES error {r.status_code}: {r.text[:200]}', file=sys.stderr)
         return 0

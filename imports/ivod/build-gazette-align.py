@@ -342,6 +342,21 @@ def process(vid):
 
 # ─── 主程式 ───────────────────────────────────────────────────────────────────
 
+def load_wait():
+    """load_wait=1：load1 > 25 或有降速旗標（/srv/config/slowdown）就暫停，降到 20 以下、旗標消失再繼續"""
+    if os.environ.get('load_wait', '0') == '0':
+        return
+    import time
+    paused = False
+    while os.getloadavg()[0] > (20 if paused else 25) or os.path.exists('/srv/config/slowdown'):
+        if not paused:
+            print(f'load1 {os.getloadavg()[0]:.1f} 或降速中，暫停', flush=True)
+        paused = True
+        time.sleep(30)
+    if paused:
+        print('繼續', flush=True)
+
+
 if __name__ == '__main__':
     force = os.environ.get('force', '0') != '0'
     limit = int(os.environ.get('limit', 0))
@@ -364,8 +379,11 @@ if __name__ == '__main__':
         if limit and done >= limit:
             break
 
-        # 檢查是否已有結果
+        # 檢查是否已有結果（先看 ivod-gazette-align/{id}.json，有就不必打開 ivod-data）
         if not force:
+            if os.path.exists(f'{IVOD_DIR}/ivod-gazette-align/{vid}.json'):
+                skipped += 1
+                continue
             data_path = f'{IVOD_DIR}/ivod-data/{vid}.json'
             if os.path.exists(data_path):
                 try:
@@ -376,6 +394,7 @@ if __name__ == '__main__':
                 except Exception:
                     pass
 
+        load_wait()
         try:
             ok, msg = process(vid)
             if ok:
