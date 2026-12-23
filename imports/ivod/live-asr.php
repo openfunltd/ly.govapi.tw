@@ -52,9 +52,14 @@ define('STREAM_BUSY_WAIT', 3);
 $stream_step = STREAM_STEP;
 // LIVE_ASR_SKIP=N：落後超過 N 秒就跳過中間、直接從最新 N 秒開始轉（看即時用；跳過的部分等 Full 上架再轉）
 $skip_lag = intval(getenv('LIVE_ASR_SKIP') ?: 0);
-define('STREAM_MAX_LAG', 60);
+// LIVE_ASR_START_BACK=N：這次啟動才第一次看到、還沒轉過的場次，從最新 N 秒前開始（不從開會補起）
+$start_back = intval(getenv('LIVE_ASR_START_BACK') ?: 0);
+// 一個 job 從送出起超過 LIVE_ASR_JOB_TIMEOUT 秒（預設 120，含排隊）還沒結束就放棄：刪掉 job 和輸入檔，照送件失敗退避後補送。
+// 12-23 試跑時 ccdata 一支 2.4 小時的錄影排在前面，我們的 job 等了 277 秒，5 場一起停住
+$job_timeout = intval(getenv('LIVE_ASR_JOB_TIMEOUT') ?: 120);
+define('STREAM_MAX_LAG', intval(getenv('LIVE_ASR_STREAM_MAX') ?: 60));   // LIVE_ASR_STREAM_MAX=180：落後 3 分鐘內都把「確定位置～現在」整段送（多場同時跑時一個 job 多處理一點，省固定開銷）
 define('STREAM_FORCE', 30);   // 一句話講超過這麼久（只有一句、整段都還在講）就直接定案，不然確定位置一直不前進
-const BIG_MAX = 300;   // 落後很多（剛啟動、asr-tool 卡住後）就一次送大段，最長約 5 分鐘：job 少、pyannote 分群與聲紋比對也比較準
+define('BIG_MAX', intval(getenv('LIVE_ASR_BIG_MAX') ?: 300));   // 落後很多（剛啟動、asr-tool 卡住後）就一次送大段，預設最長約 5 分鐘：job 少、pyannote 分群與聲紋比對也比較準
 
 /** 依落後秒數決定這段切多長：[最短, 目標, 最長] */
 function cutRange($lag)
@@ -63,7 +68,7 @@ function cutRange($lag)
         return [CUT_MIN, CUT_TARGET, CUT_MAX];
     }
     $target = min(BIG_MAX, $lag - CUT_TARGET);
-    return [$target * 0.8, $target, min(BIG_MAX * 1.2, $target * 1.2)];
+    return [$target * 0.8, $target, min(BIG_MAX, $target * 1.2)];
 }
 const ROOM_END_IDLE = 360;   // 錄音檔超過這麼久沒有新的，當這場結束，剩下不足一段的也送
 
@@ -242,7 +247,8 @@ while (!$shutdown) {
         $out_dir = "{$out_root}/{$ymd}/{$key}";
         $state = @json_decode(@file_get_contents("{$out_dir}/state.json"));
         $rooms[$key] = ['dir' => $dir, 'ymd' => $ymd, 'out' => $out_dir, 'cursor' => floatval($state->cursor ?? 0),
-            'done' => (bool)($state->done ?? false), 'meta' => json_decode(file_get_contents("{$dir}/meta.json")), 'first_seen' => time()];
+            'done' => (bool)($state->done ?? false), 'meta' => json_decode(file_get_contents("{$dir}/meta.json")), 'first_seen' => time(),
+            'fresh' => !isset($state->cursor)];
     }
     // 已結束的場次又有新錄音（院會午休後下午繼續、同一個場次）就重新開始
     if (!$dry) {
@@ -273,6 +279,13 @@ while (!$shutdown) {
         $end = end($files);
         $avail = $end[1] + $end[2] - $files[0][1];
         $idle = time() - (@filemtime($end[0]) ?: time());
+        if ($start_back and !$dry and ($r['fresh'] ?? false)) {
+            $rooms[$key]['fresh'] = false;
+            if ($avail - $r['cursor'] > $start_back) {
+                $r['cursor'] = $rooms[$key]['cursor'] = $avail - $start_back;
+                logmsg(sprintf('%s 從第 %.0f 秒（最新 %d 秒前）開始轉', $key, $r['cursor'], $start_back));
+            }
+        }
         if ($skip_lag and !$dry and $avail - $r['cursor'] > $skip_lag + 60) {
             $to = $avail - $skip_lag;
             logmsg(sprintf('%s 落後 %.0f 秒，跳過第 %.0f～%.0f 秒，從最新 %d 秒開始轉', $key, $avail - $r['cursor'], $r['cursor'], $to, $skip_lag));
@@ -351,6 +364,10 @@ while (!$shutdown) {
                         $t_start = microtime(true);
                     }
                     if (in_array($res->status, ['done', 'failed', 'error'])) {
+                        break;
+                    }
+                    if (microtime(true) - $t_submit > $job_timeout) {
+                        $res = (object)['status' => 'timeout', 'error' => "超過 {$job_timeout} 秒沒結束（{$res->status}），放棄"];
                         break;
                     }
                 }
