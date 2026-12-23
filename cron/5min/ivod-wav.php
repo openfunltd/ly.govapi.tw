@@ -349,6 +349,10 @@ if ($c_full < $max_full) {
     $max_full_id = intval(file_get_contents($ivod_dir . '/current-full-id'));
     for ($v = $max_full_id; $v > 0; $v--) {
         if ($c_full >= $max_full) break;
+        if (file_exists('/tmp/lycron-heavy-io.pause')) {          // 暫停磁碟重 IO 的批次（見 ivod-wav-full.php）：下一支不開始
+            error_log('/tmp/lycron-heavy-io.pause 存在，這一輪不再下載 Full');
+            break;
+        }
 
         $html = $ivod_dir . "/html/{$v}.html";
         if (!file_exists($html)) continue;

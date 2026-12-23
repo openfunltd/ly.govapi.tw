@@ -24,6 +24,8 @@
 """
 import argparse, glob, json, os, re, shutil, subprocess, sys, time, urllib.request
 
+# infra 要求暫停磁碟重 IO 的批次時放這個檔：每支影片開始前看到就結束這一輪，手上那支做完
+PAUSE_FILE = '/tmp/lycron-heavy-io.pause'
 sys.path.insert(0, '/srv/config/slowdown-lib')
 try:
     import slowdown
@@ -203,6 +205,9 @@ def run_continue(a):
             continue
         # 檢查點（每支影片下載前）：時間、暫存空間、全站降速、系統碟
         if time.time() - start > a.max_minutes * 60 or cache_gb() > a.max_gb:
+            break
+        if os.path.exists(PAUSE_FILE):
+            print(f'{PAUSE_FILE} 存在（暫停磁碟重 IO 的批次），這一輪不下載', file=sys.stderr)
             break
         if slowdown and slowdown.active():
             # 每天被降速擋下幾輪（一輪約 5 分鐘），週報給 infra 判斷門檻是否太嚴

@@ -23,6 +23,8 @@ python 要用裝了 opencv、numpy（可選 mediapipe）的環境，ivod_frames.
 """
 import argparse, glob, json, os, shutil, signal, subprocess, sys, tempfile, time
 
+# infra 要求暫停磁碟重 IO 的批次時放這個檔：每支影片開始前看到就結束這一輪，手上那支做完
+PAUSE_FILE = '/tmp/lycron-heavy-io.pause'
 sys.path.insert(0, '/srv/config/slowdown-lib')
 try:
     import slowdown
@@ -116,6 +118,10 @@ def main():
             need = secs / 3600 * 4 * 60 + 60
             if time.time() - start + need > a.max_minutes * 60 and LAUNCHED:
                 print(f'這一輪時間不夠，{vid} 留到下一輪')
+                stop = True
+                break
+            if os.path.exists(PAUSE_FILE):
+                print(f'{PAUSE_FILE} 存在（暫停磁碟重 IO 的批次），{vid} 留到恢復後', file=sys.stderr, flush=True)
                 stop = True
                 break
             if slowdown and slowdown.active() and not a.dry:
