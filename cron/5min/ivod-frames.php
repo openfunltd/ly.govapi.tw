@@ -6,7 +6,7 @@
 // 沒有影片時安靜結束。
 $dir = __DIR__ . '/../../imports/ivod';
 if (!getenv('IVOD_VIDEO_DIR')) putenv('IVOD_VIDEO_DIR=' . realpath($dir) . '/video-cache');
-$cmd = sprintf('cd %s && %s run-frames.py --max-minutes 50', escapeshellarg($dir), escapeshellarg($dir . '/.venv/bin/python'));
+$cmd = sprintf('cd %s && nice -n 19 %s run-frames.py --max-minutes 50', escapeshellarg($dir), escapeshellarg($dir . '/.venv/bin/python'));
 system($cmd, $ret);
 if ($ret != 0) {
     throw new Exception("Failed to run $cmd");

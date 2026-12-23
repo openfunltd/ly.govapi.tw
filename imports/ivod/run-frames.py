@@ -3,8 +3,8 @@
 ivod-wav.php 在環境變數 IVOD_VIDEO_DIR（不公開的固定目錄，例 imports/ivod/video-cache；不要放 lydata/，那裡會直接公開；
 也不要放 /tmp，開機和過期會被清掉）有設時，轉完 wav 會把 Full 影片另存成 {IVOD_VIDEO_DIR}/{id}.mp4；
 這支程式接手：
-  - 同時跑 --workers 支（預設 2，infra 2026-12-16 同意；每支 ffmpeg -threads 2、nice），由新到舊（每天的新影片優先於長期回補）；
-    白天 load 常超過 15 或因此常開降速旗標，就退回 --workers 1
+  - 同時跑 --workers 支（預設 1；每支 ffmpeg -threads 1、OpenCV／numpy 單執行緒、整個 nice -n 19），由新到舊（每天的新影片優先於長期回補）。
+    infra 2026-12-22：12 核 CPU 被吃滿、一天自動降速 10 次，原本 2 支（每支 python 約 1.5 核＋ffmpeg 約 1.4 核）改成 1 支
   - 結果寫到 IVOD_FRAMES_DIR（預設 imports/ivod/frames）/{id}/（result.json＋頭像、投影片、表決等小圖），成功就刪 mp4；
     中斷或失敗留下的半套結果會清掉，ivod-wav 寫到一半的 .tmp.mp4 超過 2 小時沒動也清掉
   - 會議名稱有「公聽會」的（ivod-data/{id}.json）單人鏡頭的臉也收（外部專家不會出現在質詢的左右分割畫面）
@@ -35,7 +35,7 @@ MAX_FAIL = 3
 
 def publish(vid):
     """發布成品（publish-frames.py）；失敗不影響分析結果，下一輪再補"""
-    r = subprocess.run(['nice', sys.executable, os.path.join(HERE, 'publish-frames.py'), vid], capture_output=True, text=True)
+    r = subprocess.run(['nice', '-n', '19', sys.executable, os.path.join(HERE, 'publish-frames.py'), vid], capture_output=True, text=True)
     if r.returncode == 0:
         print('  ' + r.stdout.strip())
     else:
@@ -62,7 +62,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--max-minutes', type=float, default=50)
     ap.add_argument('--dry', action='store_true')
-    ap.add_argument('--workers', type=int, default=2, help='同時分析幾支（infra 2026-12-16 同意 2 支）')
+    ap.add_argument('--workers', type=int, default=1, help='同時分析幾支（infra 2026-12-22 改回 1 支）')
     a = ap.parse_args()
     vdir = os.environ.get('IVOD_VIDEO_DIR')
     if not vdir or not os.path.isdir(vdir):
@@ -148,10 +148,11 @@ def launch(vid, path, secs, hearing, out_root):
     partial = os.path.join(out_root, vid)
     if os.path.isdir(partial):          # 上一輪中斷留下的半套結果
         shutil.rmtree(partial)
-    cmd = ['nice', sys.executable, os.path.join(HERE, 'ivod_frames.py'), path, out_root, vid] + (['hearing'] if hearing else [])
+    cmd = ['nice', '-n', '19', sys.executable, os.path.join(HERE, 'ivod_frames.py'), path, out_root, vid] + (['hearing'] if hearing else [])
     # 輸出寫暫存檔（同時跑兩支，用 PIPE 沒人讀會塞住）；自己一個 process group：逾時時連同 ffmpeg 一起砍
     out, err = tempfile.TemporaryFile('w+'), tempfile.TemporaryFile('w+')
-    pr = subprocess.Popen(cmd, stdout=out, stderr=err, text=True, start_new_session=True)
+    pr = subprocess.Popen(cmd, stdout=out, stderr=err, text=True, start_new_session=True,
+                          env=dict(os.environ, OMP_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1', MKL_NUM_THREADS='1'))
     return {'vid': vid, 'path': path, 'pr': pr, 'out': out, 'err': err,
             'deadline': time.time() + min(45 * 60, secs / 2 + 600)}
 

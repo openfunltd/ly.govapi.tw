@@ -13,7 +13,7 @@
 import cv2, json, os, subprocess, sys, shutil, collections
 import numpy as np
 
-cv2.setNumThreads(2)
+cv2.setNumThreads(1)   # infra 2026-12-22：4090 CPU 不夠用，一支限約 1 核
 HERE = os.path.dirname(os.path.abspath(__file__))
 MODELS = os.environ.get('IVOD_FRAME_MODELS', os.path.join(HERE, 'models'))
 W, H = 1280, 720
@@ -21,7 +21,7 @@ W, H = 1280, 720
 
 def frames(path):
     """每秒一張 BGR 畫面（sec, img）"""
-    cmd = ['nice', 'ffmpeg', '-nostdin', '-loglevel', 'error', '-threads', '2', '-i', path,
+    cmd = ['nice', '-n', '19', 'ffmpeg', '-nostdin', '-loglevel', 'error', '-threads', '1', '-i', path,
            '-vf', f'fps=1,scale={W}:{H}', '-f', 'rawvideo', '-pix_fmt', 'bgr24', '-']
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE)
     n = W * H * 3
