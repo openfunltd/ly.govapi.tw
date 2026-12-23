@@ -52,7 +52,7 @@ define('STREAM_BUSY_WAIT', 3);
 $stream_step = STREAM_STEP;
 // LIVE_ASR_SKIP=N：落後超過 N 秒就跳過中間、直接從最新 N 秒開始轉（看即時用；跳過的部分等 Full 上架再轉）
 $skip_lag = intval(getenv('LIVE_ASR_SKIP') ?: 0);
-// LIVE_ASR_START_BACK=N：這次啟動才第一次看到、還沒轉過的場次，從最新 N 秒前開始（不從開會補起）
+// LIVE_ASR_START_BACK=N：程式啟動時各場次落後超過 N 秒就從最新 N 秒前開始（不從開會或上次停的地方補起）
 $start_back = intval(getenv('LIVE_ASR_START_BACK') ?: 0);
 // 一個 job 從送出起超過 LIVE_ASR_JOB_TIMEOUT 秒（預設 120，含排隊）還沒結束就放棄：刪掉 job 和輸入檔，照送件失敗退避後補送。
 // 12-23 試跑時 ccdata 一支 2.4 小時的錄影排在前面，我們的 job 等了 277 秒，5 場一起停住
@@ -248,7 +248,7 @@ while (!$shutdown) {
         $state = @json_decode(@file_get_contents("{$out_dir}/state.json"));
         $rooms[$key] = ['dir' => $dir, 'ymd' => $ymd, 'out' => $out_dir, 'cursor' => floatval($state->cursor ?? 0),
             'done' => (bool)($state->done ?? false), 'meta' => json_decode(file_get_contents("{$dir}/meta.json")), 'first_seen' => time(),
-            'fresh' => !isset($state->cursor)];
+            'fresh' => true];
     }
     // 已結束的場次又有新錄音（院會午休後下午繼續、同一個場次）就重新開始
     if (!$dry) {
@@ -338,7 +338,11 @@ while (!$shutdown) {
             if (!getenv('LIVE_ASR_NO_SLOWDOWN')) {   // 展示時可設 LIVE_ASR_NO_SLOWDOWN=1 不理全站降速（load1 > 25 仍暫停）
                 system('bash -c "source /srv/config/slowdown-lib/slowdown.sh; slowdown_wait"');
             }
-            while (sys_getloadavg()[0] > 25 and !$shutdown) {
+            $max_load = floatval(getenv('LIVE_ASR_MAX_LOAD') ?: 25);   // load1 超過就暫停（展示時可調高）
+            if (sys_getloadavg()[0] > $max_load) {
+                logmsg(sprintf('load1 %.1f 超過 %.0f，暫停到降下來', sys_getloadavg()[0], $max_load));
+            }
+            while (sys_getloadavg()[0] > $max_load and !$shutdown) {
                 sleep(60);
             }
             $name = sprintf('live-asr-%s-%s-%d.wav', $r['ymd'], $key, $r['cursor'] * 1000);
