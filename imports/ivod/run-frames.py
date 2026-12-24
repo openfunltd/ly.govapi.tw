@@ -15,10 +15,14 @@ ivod-wav.php 在環境變數 IVOD_VIDEO_DIR（不公開的固定目錄，例 imp
     等到這一輪的時間用完還沒解除就結束，下一輪再看。同一支影片分析到一半不停
   - 失敗記在 frames/{id}.fail，同一支失敗 3 次就放棄並刪 mp4，免得影片一直堆著佔空間
   - 每輪最多 --max-minutes 分鐘（run.php 對 5min 的作業超過 1 小時會砍掉），剩下的下一輪接著跑；
-    一支影片也有逾時（影片長度的一半＋10 分鐘，最多 45 分鐘）
+    一支影片也有逾時：影片長度的 1/4＋10 分鐘（實測分析約影片長度的 0.11 倍，留 2 倍餘裕），
+    但不超過這一輪剩下的時間＋5 分鐘（免得 run.php 一小時砍掉時留下沒人收的分析程序）。
+    原本固定最多 45 分鐘，2026-12-24 9 小時 40 分的 17932 要約 64 分鐘，連續 3 次逾時被放棄
+  - 估計一輪跑不完的超長影片（約 6.5 小時以上）排程不跑、不算失敗、影片留著，
+    另外手動跑：IVOD_VIDEO_DIR=... python run-frames.py --max-minutes 150 {id}
 沒設 IVOD_VIDEO_DIR 或沒有影片時安靜結束。
 
-用法：IVOD_VIDEO_DIR=... python run-frames.py [--max-minutes 50] [--dry]
+用法：IVOD_VIDEO_DIR=... python run-frames.py [--max-minutes 50] [--dry] [id ...]
 python 要用裝了 opencv、numpy（可選 mediapipe）的環境，ivod_frames.py 用同一個 python 跑。
 """
 import argparse, glob, json, os, shutil, signal, subprocess, sys, tempfile, time
@@ -62,6 +66,7 @@ def duration(path):
 
 def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument('ids', nargs='*', help='只跑這幾支（手動跑超長影片用；不給就是 IVOD_VIDEO_DIR 裡全部）')
     ap.add_argument('--max-minutes', type=float, default=50)
     ap.add_argument('--dry', action='store_true')
     ap.add_argument('--workers', type=int, default=1, help='同時分析幾支（infra 2026-12-22 改回 1 支）')
@@ -93,6 +98,8 @@ def main():
     todo = []
     for path in videos:
         vid = os.path.basename(path)[:-4]
+        if a.ids and vid not in a.ids:
+            continue
         if os.path.exists(os.path.join(out_root, vid, 'result.json')):
             print(f'{vid}: 已經分析過，刪影片')
             if not a.dry:
@@ -114,8 +121,13 @@ def main():
             path = todo[0]
             vid = os.path.basename(path)[:-4]
             secs = duration(path)
-            # 估計：每小時影片約 4 分鐘；這一輪剩的時間不夠就留給下一輪（這一輪的第一支一定跑）
-            need = secs / 3600 * 4 * 60 + 60
+            # 估計：分析約影片長度的 0.12 倍（2026-12-24 實測 0.09～0.12）；這一輪剩的時間不夠就留給下一輪（這一輪的第一支一定跑）
+            need = secs * 0.12 + 60
+            if need > a.max_minutes * 60:
+                print(f'{vid}: {secs / 3600:.1f} 小時，估計 {need / 60:.0f} 分鐘超過一輪的 {a.max_minutes:.0f} 分鐘，'
+                      f'排程不跑、影片留著，請手動加大 --max-minutes 跑', file=sys.stderr, flush=True)
+                todo.pop(0)
+                continue
             if time.time() - start + need > a.max_minutes * 60 and LAUNCHED:
                 print(f'這一輪時間不夠，{vid} 留到下一輪')
                 stop = True
@@ -140,7 +152,7 @@ def main():
             print(f'{vid}: {secs / 60:.0f} 分鐘' + ('（公聽會，單人鏡頭也抓臉）' if hearing else ''), flush=True)
             if a.dry:
                 continue
-            running[vid] = launch(vid, path, secs, hearing, out_root)
+            running[vid] = launch(vid, path, secs, hearing, out_root, start + a.max_minutes * 60 + 300)
             LAUNCHED.append(vid)
         if not running and (stop or not todo or a.dry):
             break
@@ -150,7 +162,7 @@ def main():
 LAUNCHED = []          # 這一輪開跑過的影片
 
 
-def launch(vid, path, secs, hearing, out_root):
+def launch(vid, path, secs, hearing, out_root, round_end):
     partial = os.path.join(out_root, vid)
     if os.path.isdir(partial):          # 上一輪中斷留下的半套結果
         shutil.rmtree(partial)
@@ -160,7 +172,7 @@ def launch(vid, path, secs, hearing, out_root):
     pr = subprocess.Popen(cmd, stdout=out, stderr=err, text=True, start_new_session=True,
                           env=dict(os.environ, OMP_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1', MKL_NUM_THREADS='1'))
     return {'vid': vid, 'path': path, 'pr': pr, 'out': out, 'err': err,
-            'deadline': time.time() + min(45 * 60, secs / 2 + 600)}
+            'deadline': min(time.time() + secs / 4 + 600, round_end)}
 
 
 def finish(r, out_root):
