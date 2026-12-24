@@ -11,7 +11,11 @@
   3. 每則發言取開頭 40 字：雙字詞投票找候選起點，再用 SequenceMatcher 驗證相似度。
      同一份文件裡只往後找（下一則不能比上一則早），視窗 40 分鐘（16 字以下的短句 3 分鐘），候選位置相似度差不多時取最早的；視窗內找不到（休息、跨天）時，
      16 字以上的句子可以往後整條找（相似度要 0.7 以上，制式短句不拿來重新定錨）。
-  4. 只對「發言」「主席程序」：附件、表決名單、標題不是念出來的；報告事項「一併宣讀」的那串
+  4. 公報時鐘戳記（「蔡委員其昌：（11時22分）」、休息／繼續開會）是可靠的時間：每則發言只能對到
+     「前一個戳記 − 10 分鐘」到「下一個戳記 ＋ 10 分鐘」之間。沒有這個限制時，院會逐條表決一再重複的主席制式句
+     （「現在依登記順序發言」「宣告表決結果」）一對錯就整串往後跑，院會-11-1-15 一份 5/24 白天的文件被對到 5/24 晚上和 5/28。
+     戳記只有時分、日期用文件的日期；文件裡的戳記時間倒退（跨天的文件）就不加限制。
+  5. 只對「發言」「主席程序」：附件、表決名單、標題不是念出來的；報告事項「一併宣讀」的那串
      「請問院會…有無異議」實際上沒念，對不到是對的。
 
 結果存 speech-time-align/{lcidc}.json，key 是 block_line-block_part（不用 seq：parser 改版 seq 會變），
@@ -36,8 +40,8 @@ import lyapi_es  # noqa: E402
 
 IVOD_DIR = os.path.join(HERE, '..', 'ivod')
 STATE_DIR = os.path.join(HERE, 'speech-state')
-OUT_DIR = os.path.join(HERE, 'speech-time-align')
-VERSION = 3
+OUT_DIR = os.getenv('out_dir') or os.path.join(HERE, 'speech-time-align')   # out_dir=… 試算時寫到別處比較
+VERSION = 3   # 全面重匯步驟 1 跑完再改 4
 
 QLEN = 40            # 每則發言拿開頭幾個字去找
 WIN_SEC = 2400       # 定錨後往後找的視窗
@@ -53,6 +57,7 @@ GAP_NARROW = 180     # 第二輪：前後對齊點相隔 3 分鐘以內的夾縫
 TH_GAP = 0.35
 TH_GAP_SHORT = 0.55
 SPOKEN = ('發言', '主席程序')
+CLOCK_MARGIN = 600   # 公報時鐘戳記前後容許的秒數（戳記只到分；影片時間與實際時間也有誤差）
 
 S2T = opencc.OpenCC('s2t')
 STRIP = re.compile(r'[^一-鿿A-Za-z0-9]')
@@ -147,8 +152,85 @@ class Timeline:
         return min((c for c in cands if c[1] >= best - 0.1), key=lambda c: c[0])
 
 
+def rule_times(docs):
+    """公報時鐘戳記：[(seq, epoch)]，依 seq。AI 對到後原本的時間在 rule_time。
+    Clip 起點不用：院會同一位委員一天有好幾支 Clip，對到別段的 Clip 時間會前後亂跳（院會-11-1-15 1134701_00005）"""
+    out = []
+    for d in docs:
+        if d.get('rule_time') and d.get('rule_time_source') == 'gazette-clock':
+            t = d['rule_time']
+        elif d.get('time_source') == 'gazette-clock' and d.get('time_start'):
+            t = d['time_start']
+        else:
+            continue
+        out.append((d['seq'], datetime.datetime.fromisoformat(t).timestamp()))
+    return out
+
+
+def clock_bounds(docs, tl, shift=0):
+    """每則發言可以對到的位置範圍 {seq: (lo, hi)}：前一個戳記 − 10 分鐘 到 下一個戳記 ＋ 10 分鐘。
+    沒有戳記、或戳記時間倒退超過 30 分鐘（跨天的文件，戳記的日期不可靠）回傳 None（不限制）"""
+    rts = [(s, t + shift) for s, t in rule_times(docs)]
+    if not rts:
+        return None
+    for (s1, t1), (s2, t2) in zip(rts, rts[1:]):
+        if t2 < t1 - 1800:
+            return None
+    n = len(tl.text)
+    out = {}
+    k = 0
+    for d in docs:
+        seq = d['seq']
+        while k < len(rts) and rts[k][0] <= seq:
+            k += 1
+        # rts[k-1] 是 seq 之前（含自己）最後一個戳記，rts[k] 是之後第一個；自己有戳記時兩邊都用自己
+        prev = rts[k - 1][1] if k > 0 else None
+        nxt = rts[k - 1][1] if k > 0 and rts[k - 1][0] == seq else (rts[k][1] if k < len(rts) else None)
+        lo = bisect.bisect_left(tl.times, prev - CLOCK_MARGIN) if prev is not None else 0
+        hi = bisect.bisect_right(tl.times, nxt + CLOCK_MARGIN) if nxt is not None else n
+        out[seq] = (lo, hi)
+    return out
+
+
 def align_doc(docs, tl):
-    """一份文件的發言（依 seq）→ {seq: (位置, 相似度)}"""
+    """一份文件的發言（依 seq）→ {seq: (位置, 相似度)}
+    戳記只有時分，日期是文件的日期，續冊的日期來自公報目錄、跨天的會議可能是別天。
+    文件日期的影片涵蓋得到所有戳記就用文件日期（院會-11-1-14 1134401_00006：5/17 晚上的續冊，
+    不加限制時制式句多半對到 5/21，不能拿不加限制的結果投票）；涵蓋不到才在其他天裡挑，
+    挑影片涵蓋得到所有戳記、且不加限制對齊時落在戳記範圍內最多的那天"""
+    rts = rule_times(docs)
+    if not rts or not clock_bounds(docs, tl):
+        return _align(docs, tl, {})
+    base = datetime.datetime.fromtimestamp(rts[0][1]).date()
+    days = sorted({datetime.datetime.fromtimestamp(t).date() for t in tl.starts.values()}
+                  | {datetime.datetime.fromtimestamp(tl.times[-1]).date()})
+    ranges = []                              # 每支影片逐字稿的起訖
+    for k, v in enumerate(tl.owner):
+        if not ranges or ranges[-1][2] != v:
+            ranges.append([tl.times[k], tl.times[k], v])
+        ranges[-1][1] = tl.times[k]
+
+    def covered(shift):
+        return all(any(a - CLOCK_MARGIN <= t + shift <= b + CLOCK_MARGIN for a, b, _ in ranges) for _, t in rts)
+
+    if covered(0):
+        return _align(docs, tl, clock_bounds(docs, tl))
+    free = _align(docs, tl, {})
+    best = None
+    for day in days:
+        shift = (day - base).days * 86400
+        if not covered(shift):
+            continue
+        b = clock_bounds(docs, tl, shift)
+        score = sum(1 for seq, (p, sc) in free.items() if seq in b and b[seq][0] <= p < b[seq][1])
+        if best is None or score > best[0] or (score == best[0] and shift == 0):
+            best = (score, shift, b)
+    if not best or not best[0]:
+        return free
+    return _align(docs, tl, best[2])
+
+
+def _align(docs, tl, bounds):
     out = {}
     pos, last, anchored = 0, -1, False
     spos, weak = 0, []                       # 最後一個強定錨點之後的位置、之後的弱定錨點（seq）
@@ -160,8 +242,13 @@ def align_doc(docs, tl):
         if len(c) < 4:
             continue
 
+        blo, bhi = bounds.get(d['seq'], (0, n))
+
         def search(lo, hi):
+            lo, hi = max(lo, blo), min(hi, bhi)     # 公報時鐘戳記夾住的範圍
             best = (None, 0.0, 0)
+            if hi - lo < 2:
+                return best
             for off in (0, QLEN, 2 * QLEN):       # 開頭比不到就試後面一段，起點往回推 off 個字
                 q = c[off:off + QLEN]
                 if len(q) < 6:
@@ -209,11 +296,11 @@ def align_doc(docs, tl):
             spos, weak = pos, []
         else:
             weak.append(d['seq'])
-    fill_gaps(docs, tl, out)
+    fill_gaps(docs, tl, out, bounds)
     return out
 
 
-def fill_gaps(docs, tl, out):
+def fill_gaps(docs, tl, out, bounds):
     """第二輪：沒對到的發言夾在前後兩個對齊點之間，只在這段範圍內重找。
     範圍已經被前後對齊點限縮，門檻可以放寬；同一段夾縫裡的候選位置要依序遞增，取相似度總和最大的組合。
     文件開頭、結尾（只有一邊有對齊點）往外找一個視窗，用原本的門檻。"""
@@ -270,7 +357,8 @@ def fill_gaps(docs, tl, out):
                 need = TH_GAP if ql >= 16 else TH_GAP_SHORT
             else:
                 need = TH if ql >= 16 else TH_SHORT
-            if p is not None and sc >= need and lo <= p < hi:
+            blo, bhi = bounds.get(seq, (0, n))
+            if p is not None and sc >= need and lo <= p < hi and blo <= p < bhi:
                 cands.append((seq, p, sc))
         # 依序遞增、相似度總和最大
         m = len(cands)
@@ -310,7 +398,7 @@ def fulls_by_meet():
 def speech_docs(lcidc):
     hits = lyapi_es.scroll_all('speech', {
         'sort': [{'seq': 'asc'}],
-        '_source': ['seq', 'block_line', 'block_part', 'kind', 'text'],
+        '_source': ['seq', 'block_line', 'block_part', 'kind', 'text', 'time_start', 'time_source', 'rule_time', 'rule_time_source'],
         'query': {'term': {'lcidc_id': lcidc}},
     })
     return [h['_source'] for h in hits]
@@ -326,7 +414,46 @@ def signature(state, vids):
 
 # ───────────────────────── 主程式 ─────────────────────────
 
+def io_full():
+    try:
+        for line in open('/proc/pressure/io'):
+            if line.startswith('full'):
+                return float(re.search(r'avg60=([\d.]+)', line).group(1))
+    except OSError:
+        pass
+    return 0.0
+
+
+def load_wait():
+    """load_wait=1（全面重算用）：load1 > 25 或有降速旗標（/srv/config/slowdown）就暫停，降到 20 以下、旗標消失再繼續；
+    平日 09–15 另外看 /proc/pressure/io 的 full avg60，高於 20 暫停、降到 10 以下再繼續"""
+    if not os.getenv('load_wait'):
+        return
+    import time
+    paused = False
+    while True:
+        now = datetime.datetime.now()
+        day = now.weekday() < 5 and 9 <= now.hour < 15
+        if not (os.getloadavg()[0] > (20 if paused else 25) or os.path.exists('/srv/config/slowdown')
+                or (day and io_full() > (10 if paused else 20))):
+            break
+        if not paused:
+            print(f'{now:%H:%M:%S} load1 {os.getloadavg()[0]:.1f}／io full {io_full():.1f} 或降速中，暫停', file=sys.stderr, flush=True)
+        paused = True
+        time.sleep(30)
+    if paused:
+        print(f'{datetime.datetime.now():%H:%M:%S} 繼續', file=sys.stderr, flush=True)
+
+
 def main():
+    # 鎖：全面重算（約 45 分鐘）時 3hr cron 的那一輪直接跳過，不要兩支同時算
+    import fcntl
+    lock = open(os.path.join(HERE, '.align-speech-time.lock'), 'w')
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print('align-speech-time: 上一輪還在跑，略過', file=sys.stderr)
+        return
     force, dry, show = bool(os.getenv('force')), bool(os.getenv('dry')), bool(os.getenv('show'))
     only_meet = os.getenv('meet_id')
     only = set(sys.argv[1:])
@@ -351,6 +478,7 @@ def main():
     done = skipped = changed = 0
     tot_spoken = tot_hit = 0
     for lc, st, vids in targets:
+        load_wait()
         out_path = os.path.join(OUT_DIR, f'{lc}.json')
         sig = signature(st, vids)
         old = json.load(open(out_path)) if os.path.exists(out_path) else None

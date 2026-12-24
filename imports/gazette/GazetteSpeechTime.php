@@ -6,7 +6,8 @@
  *   video 指向那支 Full 與秒數。
  * - 沒對到的「發言／主席程序／宣讀表決」：在前後兩個對到的點之間依字數內插（time_source=interpolated）；
  *   第一個對到的點之前用第一個點、最後一個之後用最後一個點。
- * - 公報時鐘戳記（gazette-clock）與 Clip 起點（clip）是另外的可靠來源，不動。
+ * - 公報時鐘戳記（gazette-clock）與 Clip 起點（clip）是另外的可靠來源：沒對到的不動；對到的改用 AI 時間（精確到秒），
+ *   原本的時間留在 rule_time／rule_time_source。
  * 一份文件一個點都沒對到就完全不動（維持 parser 原本的時間）。
  */
 class GazetteSpeechTime
@@ -61,6 +62,11 @@ class GazetteSpeechTime
             $it = $align['items'][$key] ?? null;
             if (!$it or substr(md5($d['text']), 0, 10) !== ($it['h'] ?? '')) continue;
             $ts = strtotime($it['t']);
+            if (in_array($d['time_source'] ?? null, ['gazette-clock', 'clip'])) {
+                // 公報時鐘／Clip 起點被 AI 時間取代時留一份：align-speech-time.py 用來限制對齊範圍（主席制式句不能對到戳記之外）
+                $d['rule_time'] = $d['time_start'];
+                $d['rule_time_source'] = $d['time_source'];
+            }
             $d['time_start'] = self::iso($ts);
             $d['time_source'] = 'ai-transcript';
             $d['video'] = ['ivod_id' => intval($it['ivod_id']), 'offset' => intval($it['offset'])];

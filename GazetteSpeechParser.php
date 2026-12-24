@@ -13,7 +13,7 @@
  */
 class GazetteSpeechParser
 {
-    const VERSION = 7; // 7: 院會報告事項議程項目拆成 agenda_items（案由、議事處意見、對到的議案編號）；宣讀的提案拆成 proposals（案由、提案人、連署人）、黨團共識拆成 consensus（條文、黨團代表）、宣讀表決連到 gazette_vote（vote_id）；解析標題區塊（時間、地點、主席、議程、與會人員名單），官員／其他發言者對回名單補 speaker_org（2026-12-10）。6: 主席發言在「宣告結果」後接「新動作」的地方拆成多則（block_part），段落切分才能把結果和下一案分開（2026-12-09）。5: 非發言者的「某某：」與連續附件併成一則、分冊標記、標題判斷、逐則公報頁次（2026-12-09）。2: 原住民族姓名（羅馬拼音、「．」）的委員／官員正規化、委員名對回 legislator 寫法
+    const VERSION = 8; // 8: 續冊（沒有時間行）的時鐘戳記用公報目錄日期，原本日期是空的、戳記都沒有時間（2026-12-24）。7: 院會報告事項議程項目拆成 agenda_items（案由、議事處意見、對到的議案編號）；宣讀的提案拆成 proposals（案由、提案人、連署人）、黨團共識拆成 consensus（條文、黨團代表）、宣讀表決連到 gazette_vote（vote_id）；解析標題區塊（時間、地點、主席、議程、與會人員名單），官員／其他發言者對回名單補 speaker_org（2026-12-10）。6: 主席發言在「宣告結果」後接「新動作」的地方拆成多則（block_part），段落切分才能把結果和下一案分開（2026-12-09）。5: 非發言者的「某某：」與連續附件併成一則、分冊標記、標題判斷、逐則公報頁次（2026-12-09）。2: 原住民族姓名（羅馬拼音、「．」）的委員／官員正規化、委員名對回 legislator 寫法
 
     // 「某某：」開頭但不是發言者的文件欄位（預算決議的提案人／連署人、公文的主旨／受文者、審查報告的案由／決議…）。
     // 比對前先去掉空白（「地　　點」「主 持 人」）。主持人、協商主持人是真的發言者，不放進來
@@ -835,7 +835,8 @@ class GazetteSpeechParser
         // 不解析表決（parseVote 遇到人名對不上會丟例外，表決另有 gazette_vote index）
         $html = preg_replace('#<img[^>]*src="embedded:(image\d+\.\w+)"[^>]*>#', '〔圖$1〕', $html);
         $ret = GazetteTranscriptParser::parse($html, null, null, false);
-        $date = $meta['date'] ?? ($ret->date ?? null);
+        // 續冊沒有「時間：」行時用匯入端給的公報目錄日期（fallback_date），不然時鐘戳記全部沒有時間
+        $date = $meta['date'] ?? ($ret->date ?? ($meta['fallback_date'] ?? null));
         $chair_raw = $ret->{'主席'} ?? null;
         $chair_name = null;
         if ($chair_raw) {

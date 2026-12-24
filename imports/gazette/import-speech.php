@@ -12,6 +12,7 @@
  *   dry=1 php import-speech.php                 # 只解析、印統計，不寫 ES、不寫狀態檔
  *   force=1 dry=1 show_pages=1 show_len=200 meet_id=院會-11-5-18 php import-speech.php   # 列出每則發言的頁次與前 200 字
  *   limit=200 php import-speech.php             # 最多處理 N 份文件（背景分批回填用）
+ *   load_wait=1 ...                             # 全面重匯用：load1 > 25、降速旗標、平日 09–15 IO 壓力高就暫停
  *   pause_every=300 pause_sec=180 php import-speech.php   # 全面重匯用：每處理 N 份停一下（停的時候仍拿著鎖，cron 那輪會跳過）
  *   quiet_hours=0,3,6 ...                       # 這些整點的 :00–:30 不跑（避開 3hr cron 的爬蟲），配合 pause_every 使用
  *   upgrade_all=1 ...                           # parser 第 7 版預設只重做民國 115（2026）以後的文件，這個打開才連舊的一起重做
@@ -27,6 +28,29 @@ $dry = (bool)getenv('dry');
 $force = (bool)getenv('force');
 $limit = intval(getenv('limit')) ?: PHP_INT_MAX;
 $pause_every = intval(getenv('pause_every'));
+// load_wait=1（全面重匯用）：每份文件前檢查，load1 > 25 或有降速旗標（/srv/config/slowdown）就暫停，降到 20 以下、旗標消失再繼續；
+// 平日 09–15 另外看 /proc/pressure/io 的 full avg60，高於 20 暫停、降到 10 以下再繼續（infra 2026-12-24）
+$io_full = function () {
+    $l = @file('/proc/pressure/io') ?: [];
+    foreach ($l as $line) {
+        if (preg_match('#^full .*avg60=([\d.]+)#', $line, $m)) return floatval($m[1]);
+    }
+    return 0;
+};
+$load_wait = function () use ($io_full) {
+    if (!getenv('load_wait')) return;
+    $paused = false;
+    while (true) {
+        $day = (date('N') <= 5 && date('G') >= 9 && date('G') < 15);
+        $busy = (sys_getloadavg()[0] > ($paused ? 20 : 25) || file_exists('/srv/config/slowdown')
+            || ($day && $io_full() > ($paused ? 10 : 20)));
+        if (!$busy) break;
+        if (!$paused) error_log(sprintf('%s load1 %.1f／io full %.1f 或降速中，暫停', date('H:i:s'), sys_getloadavg()[0], $io_full()));
+        $paused = true;
+        sleep(30);
+    }
+    if ($paused) error_log(date('H:i:s') . ' 繼續');
+};
 $pause_sec = intval(getenv('pause_sec')) ?: 180;
 $quiet_hours = array_map('intval', array_filter(explode(',', (string)getenv('quiet_hours')), 'strlen'));
 $run_window = preg_match('#^(\d{1,2})-(\d{1,2})$#', (string)getenv('run_window'), $m) ? [intval($m[1]), intval($m[2])] : null;
@@ -77,6 +101,7 @@ if (!$dry) {
     Elastic::dbQuery('/{prefix}speech/_mapping', 'PUT', json_encode(['properties' => [
         'pdf_file' => ['type' => 'keyword'], 'pdf_page' => ['type' => 'integer'], 'block_part' => ['type' => 'integer'],
         'speaker_org' => ['type' => 'keyword'],
+        'rule_time' => ['type' => 'date'], 'rule_time_source' => ['type' => 'keyword'],
         'images' => ['properties' => ['url' => ['type' => 'keyword'], 'thumb' => ['type' => 'keyword'], 'width' => ['type' => 'integer'], 'height' => ['type' => 'integer']]],
         'vote_id' => ['type' => 'keyword'],
         'proposals' => ['properties' => [
@@ -757,6 +782,7 @@ foreach ($targets as $lcidc_id => $target) {
             continue;
         }
     }
+    $load_wait();
     if (!$dry and !$in_window()) {
         Elastic::dbBulkCommit();
         error_log(sprintf('%s 不在執行時段 %d-%d，已處理 %d 份，拿著鎖等到時段開始', date('H:i:s'), $run_window[0], $run_window[1], $done));
@@ -810,6 +836,7 @@ foreach ($targets as $lcidc_id => $target) {
     if (count($chairs) === 1) {
         $meta['chair'] = array_key_first($chairs);
     }
+    $meta['fallback_date'] = $record->meetingDate[0] ?? ($meet->dates[0] ?? null);
     if (!empty($target['reflow'])) {
         $meta['date'] = $record->meetingDate[0] ?? null;
     } else {
