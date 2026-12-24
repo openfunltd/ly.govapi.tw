@@ -1481,6 +1481,10 @@ class BillParser
         if (!$values->{'屆期'}) {
             if (preg_match('#^203#', $billNo)) {
                 $values->{'屆期'} = intval(substr($billNo, 3, 2));
+            } elseif (($values->first_time ?? '') >= '2012-02-01') {
+                // 舊編號議案的流程沒有「會期」時（例：1051122070300200 審查報告只有一筆委員會發文）用第一筆流程日期推屆
+                // （LYLib::termByDate 只適用第 8 屆起）
+                $values->{'屆期'} = LYLib::termByDate($values->first_time);
             }
         }
 
@@ -1502,6 +1506,8 @@ class BillParser
             }
         }
 
+        $values = self::fillReportType($values);
+
         // 如果國會圖書館議事及發言系統有三讀紀錄，就在這邊更新
         // 注意欄位是「議案狀態」（舊版誤寫成「狀態」，流程多了一筆三讀但狀態沒改）
         if ($date = self::checkLISCLosedBill($billNo) and strpos($values->{'議案狀態'} ?? '', '三讀') === false) {
@@ -1518,6 +1524,43 @@ class BillParser
             $values->{'議案流程'}[] = $flow;
         }
 
+        return $values;
+    }
+
+    /**
+     * 審查報告的議案類別：議事網把審查報告的議案類別代碼給 60（沒有名稱，顯示成「--」），
+     * 第 8、9 屆的審查報告全部是這樣，用「議案類別=法律案」查不到。改用被審查的議案（關連議案）的類別，
+     * 類別不只一種取最多的（一樣多時法律案優先）；沒有關連議案或關連議案也沒類別的，議案名稱有「○○法／條例…草案」算法律案；
+     * 都判斷不了的維持「--」。
+     * 2026-12-24 驗證：第 10、11 屆本來就有類別的審查報告，法律案 481 筆用關連議案推出來 478 筆相同。
+     */
+    public static function fillReportType($values)
+    {
+        if (($values->{'提案來源'} ?? null) != '審查報告' or ($values->{'議案類別'} ?? null) != '--') {
+            return $values;
+        }
+        $cats = [];
+        foreach ($values->關連議案 ?? [] as $bill) {
+            $bill = (object)$bill;
+            $f = __DIR__ . "/imports/bill/bill-data/{$bill->billNo}.json.gz";
+            if (!file_exists($f)) {
+                continue;
+            }
+            $related = json_decode(gzdecode(file_get_contents($f)));
+            $cat = $related->{'議案類別'} ?? null;
+            if ($cat and $cat != '--') {
+                $cats[$cat] = ($cats[$cat] ?? 0) + 1;
+            }
+        }
+        if ($cats) {
+            uksort($cats, function($a, $b) use ($cats) {
+                if ($cats[$a] != $cats[$b]) return $cats[$b] - $cats[$a];
+                return ($b == '法律案') - ($a == '法律案');
+            });
+            $values->{'議案類別'} = array_key_first($cats);
+        } elseif (preg_match('#(法|條例|通則|規程)[^」]*草案#u', $values->{'議案名稱'} ?? '')) {
+            $values->{'議案類別'} = '法律案';
+        }
         return $values;
     }
 
