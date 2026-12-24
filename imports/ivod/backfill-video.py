@@ -1,4 +1,4 @@
-"""補下載舊的 Full 影片給畫面分析（cron/5min/ivod-frames.php → run-frames.py 會接手分析、跑完刪影片）。
+"""補下載舊的 Full 影片給畫面分析（cron/1hr/ivod-frames.php → run-frames.py 會接手分析、跑完刪影片）。
 
 新影片由 ivod-wav-full.php 轉 wav 時順便存下；這支補 cron 接上之前就轉完的。
   - 一次只抓一支，TS 分段依序下載、不並行（不要對立法院造成負擔），1M 畫質

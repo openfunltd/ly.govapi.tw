@@ -14,12 +14,13 @@ ivod-wav.php 在環境變數 IVOD_VIDEO_DIR（不公開的固定目錄，例 imp
   - 全站降速旗標（/srv/config/slowdown，見 openfun-infra docs/slowdown-flag.md）亮著時，每支影片分析前停下來等；
     等到這一輪的時間用完還沒解除就結束，下一輪再看。同一支影片分析到一半不停
   - 失敗記在 frames/{id}.fail，同一支失敗 3 次就放棄並刪 mp4，免得影片一直堆著佔空間
-  - 每輪最多 --max-minutes 分鐘（run.php 對 5min 的作業超過 1 小時會砍掉），剩下的下一輪接著跑；
-    一支影片也有逾時：影片長度的 1/4＋10 分鐘（實測分析約影片長度的 0.11 倍，留 2 倍餘裕），
-    但不超過這一輪剩下的時間＋5 分鐘（免得 run.php 一小時砍掉時留下沒人收的分析程序）。
-    原本固定最多 45 分鐘，2026-12-24 9 小時 40 分的 17932 要約 64 分鐘，連續 3 次逾時被放棄
-  - 估計一輪跑不完的超長影片（約 6.5 小時以上）排程不跑、不算失敗、影片留著，
-    另外手動跑：IVOD_VIDEO_DIR=... python run-frames.py --max-minutes 150 {id}
+  - 一次一支，每做完一支重新看 video-cache 挑編號最大的：新影片最多等手上那支做完就插到長期回補前面
+  - 排程是 cron/1hr/ivod-frames.php，每輪最多 --max-minutes 150 分鐘（run.php 對 1hr 的作業超過 3 小時會砍掉），
+    剩下的下一輪接著跑；9 小時的影片約 1 小時，放得下。原本是 5min 排程每輪 50 分鐘，
+    2026-12-24 7～9 小時的影片放不下被跳過、佔住 video-cache，backfill 等 video-cache 消化也停住
+  - 一支影片的逾時只防真的卡住：影片長度的 1/4＋10 分鐘（實測分析約影片長度的 0.07～0.12 倍），
+    但不超過這一輪剩下的時間＋5 分鐘（免得 run.php 砍掉時留下沒人收的分析程序）
+  - 手動跑指定影片：IVOD_VIDEO_DIR=... python run-frames.py --max-minutes 150 {id}
 沒設 IVOD_VIDEO_DIR 或沒有影片時安靜結束。
 
 用法：IVOD_VIDEO_DIR=... python run-frames.py [--max-minutes 50] [--dry] [id ...]
@@ -91,22 +92,28 @@ def main():
             print(f'清掉殘檔 {os.path.basename(p)}')
             if not a.dry:
                 os.remove(p)
-    # 由新到舊（IVOD 編號大的先）：每天的新影片排在長期回補的舊影片前面
-    videos = sorted((p for p in glob.glob(os.path.join(vdir, '*.mp4')) if not p.endswith('.tmp.mp4')),
-                    key=lambda p: int(os.path.basename(p)[:-4]) if os.path.basename(p)[:-4].isdigit() else 0, reverse=True)
     start = time.time()
-    todo = []
-    for path in videos:
-        vid = os.path.basename(path)[:-4]
-        if a.ids and vid not in a.ids:
-            continue
-        if os.path.exists(os.path.join(out_root, vid, 'result.json')):
-            print(f'{vid}: 已經分析過，刪影片')
-            if not a.dry:
-                os.remove(path)
-            continue
-        todo.append(path)
     running = {}            # vid → 執行中的分析
+
+    def pending():
+        """待分析的影片，由新到舊（IVOD 編號大的先）。每做完一支重新看一次 video-cache，
+        這一輪中途才下載好的新影片也會排到長期回補的舊影片前面；這一輪開跑過的（含失敗的）不再重跑"""
+        videos = sorted((p for p in glob.glob(os.path.join(vdir, '*.mp4')) if not p.endswith('.tmp.mp4')),
+                        key=lambda p: int(os.path.basename(p)[:-4]) if os.path.basename(p)[:-4].isdigit() else 0, reverse=True)
+        todo = []
+        for path in videos:
+            vid = os.path.basename(path)[:-4]
+            if (a.ids and vid not in a.ids) or vid in running or vid in LAUNCHED:
+                continue
+            if os.path.exists(os.path.join(out_root, vid, 'result.json')):
+                print(f'{vid}: 已經分析過，刪影片')
+                if not a.dry:
+                    os.remove(path)
+                continue
+            todo.append(path)
+        return todo
+
+    todo = pending()
     stop = False            # 這一輪不再開新的（時間不夠或降速到時間用完）
     waiting_slow = False
     while True:
@@ -116,18 +123,15 @@ def main():
                 continue
             del running[vid]
             finish(r, out_root)
-        # 補滿到 --workers 支：每支開始前檢查時間和全站降速
+        # 補滿到 --workers 支：每支開始前重新看 video-cache、檢查時間和全站降速
+        if not stop and len(running) < a.workers:
+            todo = pending()
         while not stop and todo and len(running) < a.workers:
             path = todo[0]
             vid = os.path.basename(path)[:-4]
             secs = duration(path)
-            # 估計：分析約影片長度的 0.12 倍（2026-12-24 實測 0.09～0.12）；這一輪剩的時間不夠就留給下一輪（這一輪的第一支一定跑）
+            # 估計：分析約影片長度的 0.12 倍（2026-12-24 實測 0.07～0.12）；這一輪剩的時間不夠就留給下一輪（這一輪的第一支一定跑）
             need = secs * 0.12 + 60
-            if need > a.max_minutes * 60:
-                print(f'{vid}: {secs / 3600:.1f} 小時，估計 {need / 60:.0f} 分鐘超過一輪的 {a.max_minutes:.0f} 分鐘，'
-                      f'排程不跑、影片留著，請手動加大 --max-minutes 跑', file=sys.stderr, flush=True)
-                todo.pop(0)
-                continue
             if time.time() - start + need > a.max_minutes * 60 and LAUNCHED:
                 print(f'這一輪時間不夠，{vid} 留到下一輪')
                 stop = True
@@ -151,6 +155,7 @@ def main():
             hearing = '公聽會' in meeting_name(vid)
             print(f'{vid}: {secs / 60:.0f} 分鐘' + ('（公聽會，單人鏡頭也抓臉）' if hearing else ''), flush=True)
             if a.dry:
+                LAUNCHED.append(vid)
                 continue
             running[vid] = launch(vid, path, secs, hearing, out_root, start + a.max_minutes * 60 + 300)
             LAUNCHED.append(vid)
