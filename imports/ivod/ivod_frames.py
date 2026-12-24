@@ -10,7 +10,7 @@
 輸出：輸出目錄/{影片編號}/result.json 與圖片（faces/ slides/ votes/ cards/ wall/ status/）
 畫面版面（1280x720、中央分隔線、表決畫面格位）是 2026 年的 IVOD；300K 影片會先放大到 1280x720 再判斷。
 """
-import cv2, json, os, subprocess, sys, shutil, collections
+import cv2, json, os, subprocess, sys, shutil, collections, tempfile
 import numpy as np
 
 cv2.setNumThreads(1)   # infra 2026-12-22：4090 CPU 不夠用，一支限約 1 核
@@ -19,23 +19,92 @@ MODELS = os.environ.get('IVOD_FRAME_MODELS', os.path.join(HERE, 'models'))
 W, H = 1280, 720
 
 
+DECODE_LOG = []          # 解碼方式，寫進 result.json：[{'from': 秒, 'decoder': 'nvdec'|'cpu', 'error': ...}]
+
+
+def _ffmpeg(path, start, gpu):
+    cmd = ['nice', '-n', '19', 'ffmpeg', '-nostdin', '-loglevel', 'error', '-threads', '1']
+    if gpu:
+        # NVDEC 解碼（Ronny 2026-12-24 同意上線、infra 2026-12-23 核准；ivod 同時 1 支，每支顯示卡記憶體 ≤ 450MB）：畫面下載回主記憶體，
+        # 先 fps 丟掉不要的畫面再縮放，CPU 只處理每秒一張。h264_cuvid 在這台跑不起來，用 -hwaccel cuda
+        cmd += ['-hwaccel', 'cuda', '-hwaccel_device', '0']
+    if start:
+        cmd += ['-ss', str(start)]
+    cmd += ['-i', path, '-vf', f'fps=1,scale={W}:{H}', '-f', 'rawvideo', '-pix_fmt', 'bgr24', '-']
+    err = tempfile.TemporaryFile()
+    return subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=err), err
+
+
+def _past(hhmm):
+    """現在是否已過今天的 HH:MM"""
+    import time
+    return bool(hhmm) and time.strftime('%H:%M') >= hhmm
+
+
+def _load_wait():
+    """IVOD_FRAMES_LOAD_WAIT=1（手動跑用）：load1 > 25 或全站降速旗標亮著就停在這裡（不讀畫面，ffmpeg 跟著停），
+    降到 20 以下、旗標解除再繼續"""
+    import time
+    def busy(th):
+        return os.getloadavg()[0] > th or os.path.exists('/srv/config/slowdown')
+    if not busy(25):
+        return
+    print(f'{time.strftime("%T")} load {os.getloadavg()[0]:.1f} 或降速中，暫停', file=sys.stderr, flush=True)
+    while busy(20):
+        time.sleep(30)
+    print(f'{time.strftime("%T")} 繼續', file=sys.stderr, flush=True)
+
+
 def frames(path):
-    """每秒一張 BGR 畫面（sec, img）"""
-    cmd = ['nice', '-n', '19', 'ffmpeg', '-nostdin', '-loglevel', 'error', '-threads', '1', '-i', path,
-           '-vf', f'fps=1,scale={W}:{H}', '-f', 'rawvideo', '-pix_fmt', 'bgr24', '-']
-    p = subprocess.Popen(cmd, stdout=subprocess.PIPE)
+    """每秒一張 BGR 畫面（sec, img）。先用 GPU 解碼；GPU 出錯（啟動失敗、記憶體不足、解碼錯誤）就從出錯那一秒起
+    改用 CPU 接著解，不讓整支失敗。IVOD_FRAMES_DECODER=cpu 強制用 CPU。
+    IVOD_FRAMES_NVDEC_UNTIL=HH:MM：到這個時間就從當下那一秒起改用 CPU（例：平日 09:00 起 GPU 讓給 ivod 正式處理）"""
+    gpu = os.environ.get('IVOD_FRAMES_DECODER', 'nvdec') == 'nvdec'
+    until = os.environ.get('IVOD_FRAMES_NVDEC_UNTIL')
+    load_wait = os.environ.get('IVOD_FRAMES_LOAD_WAIT') == '1'
+    if gpu and _past(until):
+        gpu = False
     n = W * H * 3
     sec = 0
-    try:
-        while True:
-            buf = p.stdout.read(n)
-            if len(buf) < n:
-                break
-            yield sec, np.frombuffer(buf, np.uint8).reshape(H, W, 3)
-            sec += 1
-    finally:
-        p.stdout.close()
-        p.wait()
+    DECODE_LOG.clear()
+    while True:
+        DECODE_LOG.append({'from': sec, 'decoder': 'nvdec' if gpu else 'cpu'})
+        p, err = _ffmpeg(path, sec, gpu)
+        switch = False
+        try:
+            while True:
+                if sec % 60 == 0:
+                    if gpu and _past(until):
+                        switch = True
+                        break
+                    if load_wait:
+                        _load_wait()
+                buf = p.stdout.read(n)
+                if len(buf) < n:
+                    break
+                yield sec, np.frombuffer(buf, np.uint8).reshape(H, W, 3)
+                sec += 1
+        finally:
+            if switch:
+                p.kill()
+            p.stdout.close()
+            p.wait()
+        if switch:
+            err.close()
+            print(f'已到 {until}，第 {sec} 秒起改用 CPU 解碼', file=sys.stderr, flush=True)
+            gpu = False
+            continue
+        err.seek(0)
+        msg = err.read().decode('utf-8', 'replace').strip()
+        err.close()
+        if gpu and (p.returncode != 0 or msg):
+            DECODE_LOG[-1]['error'] = msg[-300:] or f'ffmpeg exit {p.returncode}'
+            print(f'NVDEC 失敗，第 {sec} 秒起改用 CPU 解碼：{DECODE_LOG[-1]["error"][:200]}', file=sys.stderr, flush=True)
+            gpu = False
+            continue
+        if p.returncode != 0 or msg:
+            print(f'ffmpeg 解碼訊息（exit {p.returncode}）：{msg[-300:]}', file=sys.stderr, flush=True)
+        return
 
 
 def small_hash(img, size=(64, 36)):
@@ -381,7 +450,7 @@ def analyze(path, out_root, vid, single_faces=False):
         heads.append({'cluster': k, 'n': len(c['secs']), 'side': dict(c['side']), 'ranges': ranges(c['secs']),
                       'files': files, 'emb': [round(float(v), 5) for v in c['mean']]})
     clean = lambda lst: [{k: v for k, v in x.items() if k != '_h'} for x in lst]
-    result = {'id': vid, 'seconds': sum(kinds.values()), 'kinds': dict(kinds), 'faces': heads,
+    result = {'id': vid, 'seconds': sum(kinds.values()), 'kinds': dict(kinds), 'decode': DECODE_LOG, 'faces': heads,
               'slides': clean(slides), 'votes': votes, 'cards': clean(cards), 'wall': clean(walls), 'status': clean(boards)}
     with open(os.path.join(od, 'result.json'), 'w', encoding='utf-8') as f:
         json.dump(result, f, ensure_ascii=False)
