@@ -454,6 +454,7 @@ class BillParser
                 continue;
             }
             $table_data = new StdClass;
+            $table_data->title = $title;
             $table_data->tr_doms = [];
             $tr_dom = $table_dom->getElementsByTagName('tr')->item(0);
             $first_td_doms = $tr_dom->getElementsByTagName('td');
@@ -497,7 +498,29 @@ class BillParser
             $tables[] = $table_data;
         }
 
+        // 跨頁的對照表有時被拆成兩張、中間夾了文字，上面的合併沒接上：第二張沒有標題列（第一列就是條文、欄數跟前一張的資料列一樣），
+        // 接到前一張後面（202110209190000 資源回收再利用法：第一張 12 列、接續的 55 列原本被跳過）
+        $merged = [];
         foreach ($tables as $table_data) {
+            $prev = end($merged);
+            if ($prev and $table_data->first_td_doms->length > 1 and count($prev->tr_doms) > 1) {
+                $prev_last = $prev->tr_doms[count($prev->tr_doms) - 1]->getElementsByTagName('td')->length;
+                if ($prev_last == $table_data->first_td_doms->length
+                    and !preg_match('#(對照表|條文|說明)$#u', $table_data->title)) {
+                    foreach ($table_data->tr_doms as $tr_dom) {
+                        $prev->tr_doms[] = $tr_dom;
+                    }
+                    continue;
+                }
+            }
+            $merged[] = $table_data;
+        }
+        $tables = $merged;
+
+        foreach ($tables as $table_data) {
+            // 每張表用自己的標題判斷（原本用的是迴圈最後一張表的標題：對照表被拆成兩張、第二張開頭是條文內容時，
+            // 第一張也被跳過，例：202110209190000 資源回收再利用法）
+            $title = $table_data->title;
             $tr_doms = $table_data->tr_doms;
             $first_td_doms = $table_data->first_td_doms;
 
@@ -522,7 +545,7 @@ class BillParser
             if ($tr_doms) {
                 $record->{'對照表'} = $record->{'對照表'} ?? [];
                 try {
-                    foreach (self::getDiffTableFromTrs($tr_doms, $doc, $billNo, $date) as $diff) {
+                    foreach (self::getDiffTableFromTrs($tr_doms, $doc, $billNo, $date, $obj->title ?? null) as $diff) {
                         if (!is_null($diff)) {
                             $record->{'對照表'}[] = $diff;
                         }
@@ -548,14 +571,31 @@ class BillParser
         return preg_replace('#\s+(審查會通過條文|再修正條文|修正條文|增訂條文|現行條文|說明)$#u', '', $title);
     }
 
-    public static function getDiffTableFromTrs($tr_doms, $doc, $billNo, $date)
+    /**
+     * 對照表沒有標題列（表格第一列就是「增訂條文｜說明」這種表頭）時，用議案名稱「」裡的法案名稱當標題
+     * （例：1050923070200500「長期照顧服務法增訂第十三條之一條文草案」、1090707070200200）
+     */
+    protected static function fallbackDiff($fallback_title, $billNo, $date)
+    {
+        if (!$fallback_title or !preg_match('#「([^」]+)」#u', $fallback_title, $m)) {
+            throw new Exception("{$billNo} 沒有標題");
+        }
+        $diff = new StdClass;
+        $diff->title = $m[1];
+        $names = [];
+        $diff->law_id = self::parseLaws("「{$m[1]}」", $names, $date)[0] ?? null;
+        $diff->law_name = $names[0] ?? null;
+        $diff->{'立法種類'} = null;
+        return $diff;
+    }
+
+    public static function getDiffTableFromTrs($tr_doms, $doc, $billNo, $date, $fallback_title = null)
     {
         if (in_array($billNo, [
             "1010224070100900", // 缺少欄位？
             "1000309070100300", 
             "1000331070100400",
             "1101206070200300",
-            "1090707070200200",
         ])) {
             return;
         }
@@ -598,7 +638,8 @@ class BillParser
                 continue;
             }
 
-            switch (implode(',', $values)) {
+            // 表頭比對前去掉所有空白（1060306070200200 的表頭是「說 明」，中間夾半形空白）
+            switch (implode(',', array_map(fn($v) => preg_replace('#\s+#u', '', $v), $values))) {
             case '再修正條文,修正條文,現行條文,說明':
                 if (!is_null($diff->{'立法種類'})) {
                     yield $diff;
@@ -613,6 +654,7 @@ class BillParser
             case '修正條文,現行條文,說明':
             case '修正後條文,現行條文,說明':
             case '修正條文,現行條文,修正說明':
+            case '修正條文,原條文,說明':   // 1090928070200800
             case '修正條文,現行規定,說明':
             case '修正規定,現行規定,說明':
             case '修正前言,現行前言,說明':
@@ -622,7 +664,7 @@ class BillParser
                     $diff = new StdClass;
                     $diff->title = '立法院職權行使法部分條文修正草案對照表';
                 } else if (is_null($diff)) {
-                    throw new Exception("{$billNo} 沒有標題");
+                    $diff = self::fallbackDiff($fallback_title, $billNo, $date);
                 }
                 if (!is_null($diff->{'立法種類'})) {
                     yield $diff;
@@ -639,7 +681,7 @@ class BillParser
                     $diff = new StdClass;
                     $diff->title = '立法院職權行使法增訂第八條之一及第八條之二條文草案';
                 } else if (is_null($diff)) {
-                    throw new Exception("{$billNo} 沒有標題");
+                    $diff = self::fallbackDiff($fallback_title, $billNo, $date);
                 }
                 if (!is_null($diff->{'立法種類'})) {
                     yield $diff;
@@ -654,7 +696,7 @@ class BillParser
                 continue 2;
             case '名稱,說明':
                 if (is_null($diff)) {
-                    throw new Exception("{$billNo} 沒有標題");
+                    $diff = self::fallbackDiff($fallback_title, $billNo, $date);
                 }
                 if (!is_null($diff->{'立法種類'})) {
                     yield $diff;
