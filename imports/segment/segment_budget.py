@@ -31,6 +31,7 @@ findings/committee-budget/recovered-docs.json（依會議日期反查公報目�
   python3 scripts/segment_budget.py --check --term 11            # 全屆統計（文件沒快取的會先抓）
   python3 scripts/segment_budget.py --json out.json 委員會-11-5-23-20 …   # 輸出 meet-json
 """
+import copy
 import argparse, collections, json, os, re, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -172,8 +173,20 @@ def meet_days(meet_id, meet=None):
     return docs
 
 
+_BUDGET_MEETS_CACHE = {}
+
+
 def budget_meets(terms=(8, 9, 10, 11)):
-    """母體：{meet_id: {"meet": m, "days": {date: buckets}}}"""
+    """母體：{meet_id: {"meet": m, "days": {date: buckets}}}
+    同一個程序裡結果都一樣，算一次存起來、每次給一份複本（run-segment 一輪切很多場，原本每場都重新盤點四屆會議，
+    一場委員會 13～18 秒幾乎都花在這裡，2026-12-25 實測）"""
+    key = tuple(terms)
+    if key not in _BUDGET_MEETS_CACHE:
+        _BUDGET_MEETS_CACHE[key] = _budget_meets(terms)
+    return copy.deepcopy(_BUDGET_MEETS_CACHE[key])
+
+
+def _budget_meets(terms):
     out = {}
     for t in terms:
         ms = {m["會議代碼"]: m for m in B.list_meets(t)}
