@@ -349,7 +349,9 @@ while (!$shutdown) {
             system(sprintf('nice ffmpeg -nostdin -loglevel error -threads 2 -t %.3f -i %s -c copy -y %s', $cut, escapeshellarg($wav), escapeshellarg("{$asr_input_dir}/{$name}")));
             $sent = $cut;
             $t_submit = microtime(true);
-            [$code, $job] = asr('POST', '/jobs', ['tool' => 'pipeline', 'input' => "local:{$name}",
+            // priority=live：asr-tool 的即時通道（internal-api c94fc8c），一般工作（Clip、Full、ccdata）同時只跑 1 支、
+            // 即時工作有空的通道就直接跑，不用等前面整支錄音轉完。只有直播段落帶這個，長錄音不要帶（會佔住即時通道）
+            [$code, $job] = asr('POST', '/jobs', ['tool' => 'pipeline', 'input' => "local:{$name}", 'priority' => 'live',
                 'params' => ['language' => 'zh', 'model_id' => 'medium', 'return_embeddings' => true]]);
             $res = null;
             $t_start = null;
