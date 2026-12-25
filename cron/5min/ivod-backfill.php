@@ -8,7 +8,7 @@
 if (file_exists('/tmp/lycron-heavy-io.pause')) return;
 $dir = __DIR__ . '/../../imports/ivod';
 if (!getenv('IVOD_VIDEO_DIR')) putenv('IVOD_VIDEO_DIR=' . realpath($dir) . '/video-cache');
-$cmd = sprintf('cd %s && https_proxy= HTTPS_PROXY= nice python3 backfill-video.py --continue --until 2020-01-01 --max-minutes 45 --max-gb 16', escapeshellarg($dir));
+$cmd = sprintf('cd %s && https_proxy= HTTPS_PROXY= nice python3 backfill-video.py --continue --until 2020-01-01 --max-minutes 45 --max-gb 100', escapeshellarg($dir));
 system($cmd, $ret);
 if ($ret != 0) {
     throw new Exception("Failed to run $cmd");

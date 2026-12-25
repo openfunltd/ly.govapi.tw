@@ -36,7 +36,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 VDIR = os.environ.get('IVOD_VIDEO_DIR') or os.path.join(HERE, 'video-cache')
 FDIR = os.environ.get('IVOD_FRAMES_DIR') or os.path.join(HERE, 'frames')
 UA = {'User-Agent': 'Mozilla/5.0'}
-MIN_FREE = 50e9
+MIN_FREE = 20e9   # 2026-12-25 起 video-cache／wav 是連結，指到 /srv/scratch-20t/lyapi-ivod（quota 200GB，infra）：剩 20GB 就停
 QUEUE = os.path.join(HERE, 'backfill-video-queue.json')
 STATE = os.path.join(HERE, 'backfill-video-state.json')
 
