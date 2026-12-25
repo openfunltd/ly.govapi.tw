@@ -80,3 +80,4 @@ imports/ivod/backfill-video-queue.json
 imports/ivod/backfill-video-state.json
 imports/ivod/live-asr
 imports/ivod/live-asr.disabled
+imports/gazette/agenda-pic-ocr

@@ -102,7 +102,8 @@ if (!$dry) {
         'pdf_file' => ['type' => 'keyword'], 'pdf_page' => ['type' => 'integer'], 'block_part' => ['type' => 'integer'],
         'speaker_org' => ['type' => 'keyword'],
         'rule_time' => ['type' => 'date'], 'rule_time_source' => ['type' => 'keyword'],
-        'images' => ['properties' => ['url' => ['type' => 'keyword'], 'thumb' => ['type' => 'keyword'], 'width' => ['type' => 'integer'], 'height' => ['type' => 'integer']]],
+        'images' => ['properties' => ['url' => ['type' => 'keyword'], 'thumb' => ['type' => 'keyword'], 'width' => ['type' => 'integer'], 'height' => ['type' => 'integer'],
+            'ocr' => ['type' => 'text'], 'ocr_score' => ['type' => 'float']]],
         'vote_id' => ['type' => 'keyword'],
         'proposals' => ['properties' => [
             'title' => ['type' => 'keyword'], 'subtitle' => ['type' => 'keyword'], 'reason' => ['type' => 'text'], 'other_text' => ['type' => 'text'],
@@ -733,6 +734,12 @@ $get_images = function ($lcidc_id, $html) use ($html_dir, $pic_dir, $pic_url, $t
             'width' => $c[0],
             'height' => $c[1],
         ];
+        // ocr-images.py 的 OCR 結果（目前只做修正動議的掃描圖）：未經人工校對
+        $ocr_file = __DIR__ . "/agenda-pic-ocr/{$file}.json.gz";
+        if (file_exists($ocr_file) and ($o = json_decode(gzdecode(file_get_contents($ocr_file)), true))) {
+            $images[$name]['ocr'] = $o['text'];
+            $images[$name]['ocr_score'] = $o['score'];
+        }
     }
     if ($changed and !$dry) LYLib::savePicSizes($size_path, $sizes);
     return $images;
@@ -776,13 +783,21 @@ foreach ($targets as $lcidc_id => $target) {
             || (!getenv('upgrade_all') and ($state['version'] ?? 0) === 6 and (
                 (preg_match('#^(\d{3})\d{4}_#', $lcidc_id, $ym) and intval($ym[1]) < 115)
                 or (preg_match('#^dangtuan-(\d{4})#', $lcidc_id, $ym) and intval($ym[1]) < 2026)));   // 用 ||：「=」比 or 先算
-        if (($state['md5'] ?? '') === $md5 and $ver_ok
+        // ocr-images.py 做完這份文件的圖會寫 agenda-pic-ocr/done/{文件編號}，比狀態檔新就重匯
+        $ocr_done = __DIR__ . "/agenda-pic-ocr/done/{$lcidc_id}";
+        $ocr_ok = (!file_exists($ocr_done) || filemtime($ocr_done) <= filemtime($state_file));   // 用 ||：「=」比 or 先算
+        if (($state['md5'] ?? '') === $md5 and $ver_ok and $ocr_ok
             and ($state['meets'] ?? []) === $meet_ids and ($state['align'] ?? '') === $align_fp and $pages_ok) {
             $skipped ++;
             continue;
         }
     }
     $load_wait();
+    // stop_before=HH:MM：到這個時間就在兩份文件之間結束（已做的寫了狀態檔，下次接著跑），平日早上讓出資源用
+    if (getenv('stop_before') and date('H:i') >= getenv('stop_before') and date('H:i') < '19:00') {
+        error_log(sprintf('%s 到 stop_before %s，已處理 %d 份，結束', date('H:i:s'), getenv('stop_before'), $done));
+        break;
+    }
     if (!$dry and !$in_window()) {
         Elastic::dbBulkCommit();
         error_log(sprintf('%s 不在執行時段 %d-%d，已處理 %d 份，拿著鎖等到時段開始', date('H:i:s'), $run_window[0], $run_window[1], $done));
