@@ -9,7 +9,8 @@
     同一支影片下載到一半不停（TS 連線開著太久會逾時）
 
 長期回補（--continue，cron/5min/ivod-backfill.php）：由新往舊補到 --until，每輪最多 --max-minutes 分鐘，
-  - 待補清單從 ivod-data 建一次存 backfill-video-queue.json，一天重建一次（ivod-data 十萬個檔，不每輪掃）
+  - 待補清單從 ivod-data 建一次存 backfill-video-queue.json，一天重建一次（ivod-data 十萬個檔，不每輪掃）；
+    還沒有 AI 逐字稿（ivod-transcript/{id}.json 沒有 whisperx）的排前面，同一組裡新的先
   - 已分析／已下載／失敗 3 次的跳過，所以中斷了下一輪會從沒補到的接著補，不另記進度
   - video-cache 待分析超過 --max-gb、全站降速中：這一輪直接結束，下一輪再看（不在 cron 裡空等）
   - 單支影片的問題不擋整條佇列：播放頁顯示「不存在的網頁」（影片下架）直接記失敗 3 次永久跳過，
@@ -22,7 +23,7 @@
       python backfill-video.py 17905 17906            # 指定影片
       python backfill-video.py --continue --until 2020-01-01 --max-minutes 50
 """
-import argparse, glob, json, os, re, shutil, subprocess, sys, time, urllib.request
+import argparse, glob, json, os, re, shutil, subprocess, sys, time, urllib.error, urllib.request
 
 # infra 要求暫停磁碟重 IO 的批次時放這個檔：每支影片開始前看到就結束這一輪，手上那支做完
 PAUSE_FILE = '/tmp/lycron-heavy-io.pause'
@@ -68,7 +69,15 @@ def segments(vid):
         raise VideoError('播放頁沒有 readyPlayer')
     m3u8 = m.group(1)
     base = m3u8.rsplit('/', 1)[0] + '/'
-    m = re.search(r'^(chunklist[^\s]+\.m3u8)', get(m3u8).decode(), re.M)
+    try:
+        master = get(m3u8, tries=2).decode()
+    except urllib.error.HTTPError as e:
+        # 播放頁正常、串流伺服器對這支回 404（2026-12-25 16098 是這樣，前後年份的影片都正常）：是這支影片的問題，
+        # 不要當成 IVOD 連線出錯讓整條佇列退避，記失敗換下一支
+        if e.code == 404:
+            raise VideoError('串流主清單 404')
+        raise
+    m = re.search(r'^(chunklist[^\s]+\.m3u8)', master, re.M)
     if not m:
         raise VideoError('主清單裡沒有 chunklist')
     chunk = m.group(1)
@@ -111,11 +120,64 @@ def download(vid):
             os.remove(tmp)
 
 
+def has_ai_transcript(vid):
+    f = os.path.join(HERE, 'ivod-transcript', f'{vid}.json')
+    if not os.path.exists(f):
+        return False
+    try:
+        return bool(json.load(open(f, encoding='utf-8')).get('whisperx'))
+    except ValueError:
+        return False
+
+
+QUEUE_ORDER = 'no-ai-first'
+
+# 歷史 IVOD 補 AI 逐字稿（2026-12-25 Ronny 決定、infra 同意）：還沒有 AI 逐字稿的影片下載完，從 mp4 抽 wav 放 wav/，
+# whisper-transcript.php 只在放假日把這些歷史 wav 送 asr-tool（見那邊的說明），做完就刪 wav。不另外向立法院下載。
+# 歷史 wav 總量上限 20GB（infra），超過就先不抽；抽 wav 用 nice 19＋ionice -c3，load1 > 25 或全站降速時暫停，降到 20 以下再繼續
+WAV_DIR = os.path.join(HERE, 'wav')
+WAV_MAX_GB = 20
+
+
+def wav_gb():
+    return sum(os.path.getsize(p) for p in glob.glob(os.path.join(WAV_DIR, '*.wav'))) / 1e9
+
+
+def extract_wav(vid, deadline):
+    mp4 = os.path.join(VDIR, f'{vid}.mp4')
+    wav = os.path.join(WAV_DIR, f'{vid}.wav')
+    if (not os.path.exists(mp4) or has_ai_transcript(vid) or os.path.exists(wav)
+            or os.path.exists(os.path.join(HERE, 'ivod-asr-jobs', f'{vid}.json'))):
+        return False
+    if wav_gb() > WAV_MAX_GB:
+        return False
+    th = 25
+    while os.getloadavg()[0] > th or (slowdown and slowdown.active()):
+        if time.time() > deadline:
+            return False
+        th = 20
+        time.sleep(60)
+    tmp = wav + '.tmp'
+    r = subprocess.run(['nice', '-n', '19', 'ionice', '-c3', 'timeout', '-k', '15', '1800', 'ffmpeg', '-nostdin', '-loglevel', 'error',
+                        '-y', '-i', mp4, '-vn', '-acodec', 'pcm_s16le', '-ar', '16000', '-ac', '1', '-f', 'wav', tmp],
+                       capture_output=True, text=True)
+    if r.returncode != 0 or not os.path.exists(tmp) or os.path.getsize(tmp) < 1e6:
+        print(f'{vid}: 抽 wav 失敗 {r.stderr[-200:]}', file=sys.stderr, flush=True)
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        return False
+    os.rename(tmp, wav)
+    print(f'{vid}: 抽出 wav {os.path.getsize(wav) / 1e9:.2f} GB（歷史 AI 逐字稿用）', flush=True)
+    return True
+
+
 def queue(until):
-    """長期回補的待補清單：until（含）以後、今天以前的 Full 影片，新的先"""
+    """長期回補的待補清單：until（含）以後、今天以前的 Full 影片。
+    還沒有 AI 逐字稿的先補（2026-12-25 決定）：畫面分析的時間軸對這些會議最有用，有 AI 逐字稿的會議發言時間已經能對齊；
+    同一組裡新的先"""
     if os.path.exists(QUEUE) and time.time() - os.path.getmtime(QUEUE) < 86400:
         q = json.load(open(QUEUE, encoding='utf-8'))
-        if q.get('until') == until:
+        if q.get('until') == until and q.get('order') == QUEUE_ORDER:
             return q['ids']
     today = time.strftime('%F')
     rows = []
@@ -126,9 +188,10 @@ def queue(until):
             continue
         if d.get('type') == 'Full' and until <= (d.get('date') or '') < today:
             rows.append((d['date'], int(d['id'])))
-    ids = [str(i) for _, i in sorted(rows, reverse=True)]
+    rows = [(not has_ai_transcript(i), d, i) for d, i in rows]
+    ids = [str(i) for _, _, i in sorted(rows, reverse=True)]
     with open(QUEUE + '.tmp', 'w', encoding='utf-8') as fh:
-        json.dump({'until': until, 'built': time.strftime('%F %T'), 'ids': ids}, fh)
+        json.dump({'until': until, 'order': QUEUE_ORDER, 'built': time.strftime('%F %T'), 'ids': ids}, fh)
     os.rename(QUEUE + '.tmp', QUEUE)
     return ids
 
@@ -197,6 +260,12 @@ def run_continue(a):
         return 0
     start = time.time()
     done = 0
+    deadline = start + a.max_minutes * 60
+    # 暫存裡已下載、還沒抽 wav 的先抽（新的先，畫面分析也是新的先做完刪掉）
+    for f in sorted(glob.glob(os.path.join(VDIR, '*.mp4')), key=lambda f: -int(os.path.basename(f)[:-4])):
+        if time.time() > deadline:
+            break
+        extract_wav(os.path.basename(f)[:-4], deadline)
     for vid in queue(a.until):
         if os.path.exists(os.path.join(FDIR, vid, 'result.json')) or os.path.exists(os.path.join(VDIR, f'{vid}.mp4')):
             continue
@@ -242,6 +311,7 @@ def run_continue(a):
         size = os.path.getsize(os.path.join(VDIR, f'{vid}.mp4')) / 1e9
         print(f'{vid}: {n} 段、{size:.2f} GB、{(time.time() - t0) / 60:.1f} 分鐘', flush=True)
         done += 1
+        extract_wav(vid, deadline + 600)
     return 0
 
 

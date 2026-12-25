@@ -106,9 +106,10 @@ def main():
             if (a.ids and vid not in a.ids) or vid in running or vid in LAUNCHED:
                 continue
             if os.path.exists(os.path.join(out_root, vid, 'result.json')):
-                print(f'{vid}: 已經分析過，刪影片')
-                if not a.dry:
-                    os.remove(path)
+                if not wants_wav(vid):
+                    print(f'{vid}: 已經分析過，刪影片')
+                    if not a.dry:
+                        os.remove(path)
                 continue
             todo.append(path)
         return todo
@@ -199,7 +200,8 @@ def finish(r, out_root):
     if ok and os.path.exists(os.path.join(out_root, vid, 'result.json')):
         print(f'{vid}:  {msg}', flush=True)
         publish(vid)
-        os.remove(path)
+        if not wants_wav(vid):
+            os.remove(path)
         if os.path.exists(fail_file):
             os.remove(fail_file)
         return
@@ -211,6 +213,21 @@ def finish(r, out_root):
     if n >= MAX_FAIL:
         print(f'  {vid} 失敗 {n} 次，放棄並刪影片', file=sys.stderr)
         os.remove(path)
+
+def wants_wav(vid):
+    """還沒有 AI 逐字稿、也還沒抽 wav 的影片：分析完先不刪 mp4，等 backfill-video.py 抽出 wav（歷史 IVOD 補 AI 逐字稿用，
+    wav 暫存滿 20GB 時會先留著）。下一輪看到已分析、wav 已抽好就照常刪"""
+    here = os.path.dirname(os.path.abspath(__file__))
+    t = os.path.join(here, 'ivod-transcript', f'{vid}.json')
+    if os.path.exists(t):
+        try:
+            if json.load(open(t, encoding='utf-8')).get('whisperx'):
+                return False
+        except ValueError:
+            pass
+    return not (os.path.exists(os.path.join(here, 'wav', f'{vid}.wav'))
+                or os.path.exists(os.path.join(here, 'ivod-asr-jobs', f'{vid}.json')))
+
 
 if __name__ == '__main__':
     main()

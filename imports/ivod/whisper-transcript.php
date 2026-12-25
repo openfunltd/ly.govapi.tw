@@ -49,8 +49,81 @@ function asr_submit($wav_name) {
         ],
     ]);
     $result = curl_exec($curl);
+    $code = curl_getinfo($curl, CURLINFO_HTTP_CODE);
     curl_close($curl);
-    return json_decode($result);
+    $ret = json_decode($result) ?: new StdClass;
+    $ret->http_code = $code;
+    return $ret;
+}
+
+// ──────────────────────────────────────────────
+// 歷史 IVOD 補 AI 逐字稿（2026-12-25 Ronny 決定、infra 同意）
+// 歷史 wav（影片日期 180 天以前，由 backfill-video.py 從畫面分析下載的 mp4 抽出）只在放假日送：
+//   - 放假日看 office-calendar.json（人事行政總處辦公日曆表，補班日算上班日），清單外的日期用週六日判斷
+//   - 隔天要上班的話 23:00 以後不送新的歷史 job
+//   - 新 IVOD 一律優先，在途總數照舊最多 3 個，其中歷史最多 2 個（2026-12-25 infra：ccdata 假日也送議會歷史錄影，固定 1 個）；
+//     ocr-images.py 在跑時歷史最多 1 個（讓 OCR、ccdata 的 ASR 有空間）
+//   - 最近 10 個 job 的排隊時間中位數超過 60 秒，或 30 分鐘內送件被拒（429 等）2 次以上，就先不送歷史
+// 每個 job 結束記一行到 ivod-asr-log.jsonl（排隊／處理秒數、音訊長度、是否歷史），每天的回報從這裡算
+// ──────────────────────────────────────────────
+
+$asr_log = $ivod_dir . '/ivod-asr-log.jsonl';
+
+function asr_log($row) {
+    global $asr_log;
+    file_put_contents($asr_log, json_encode($row, JSON_UNESCAPED_UNICODE) . "\n", FILE_APPEND | LOCK_EX);
+}
+
+function is_off_day($ts) {
+    static $cal = null;
+    if ($cal === null) {
+        $cal = json_decode(@file_get_contents(__DIR__ . '/office-calendar.json'), true)['days'] ?? [];
+    }
+    $d = date('Y-m-d', $ts);
+    if (isset($cal[$d])) return $cal[$d]['off'];
+    return date('N', $ts) >= 6;
+}
+
+function history_window() {
+    if (!is_off_day(time())) return false;
+    if (intval(date('G')) >= 23 && !is_off_day(time() + 86400)) return false;
+    return true;
+}
+
+function is_history_ivod($v) {
+    global $ivod_dir;
+    $f = $ivod_dir . "/ivod-data/{$v}.json";
+    if (!file_exists($f)) return false;
+    $date = json_decode(file_get_contents($f))->date ?? '';
+    return $date && strtotime($date) < time() - 180 * 86400;
+}
+
+// 歷史 job 能不能送：回傳 [上限, 原因]
+function history_cap() {
+    global $asr_log;
+    if (!history_window()) return [0, '非放假日'];
+    $rows = [];
+    if (file_exists($asr_log)) {
+        $fp = fopen($asr_log, 'r');
+        fseek($fp, max(0, filesize($asr_log) - 200000));
+        while (($line = fgets($fp)) !== false) {
+            if ($r = json_decode($line)) $rows[] = $r;
+        }
+        fclose($fp);
+    }
+    $q = [];
+    $rejects = 0;
+    foreach ($rows as $r) {
+        if (isset($r->queued_s)) $q[] = $r->queued_s;
+        if (($r->status ?? '') === 'submit_fail' && $r->at > time() - 1800) $rejects++;
+    }
+    $q = array_slice($q, -10);
+    sort($q);
+    if (count($q) >= 3 && $q[intdiv(count($q), 2)] > 60) return [0, '排隊中位數 ' . $q[intdiv(count($q), 2)] . ' 秒'];
+    if ($rejects >= 2) return [0, "30 分鐘內送件被拒 {$rejects} 次"];
+    exec('pgrep -f "[o]cr-images.py"', $out);
+    if ($out) return [1, 'OCR 在跑'];
+    return [2, ''];
 }
 
 // pipeline 結果轉成向下相容的舊格式（同時保留 pipeline 原始結果）
@@ -177,12 +250,33 @@ function empty_result_retry($v, $result) {
     return true;
 }
 
+function log_job_end($v, $result) {
+    global $ivod_dir;
+    $info = json_decode(@file_get_contents($ivod_dir . "/ivod-asr-jobs/{$v}.json"));
+    $first = $result->stage_history[0]->at ?? null;
+    asr_log([
+        'v' => $v, 'history' => $info->history ?? false, 'status' => $result->status, 'at' => time(),
+        'submitted_at' => $info->submitted_at ?? null,
+        'queued_s' => ($first && isset($result->created_at)) ? $first - $result->created_at : null,
+        'proc_s' => ($first && isset($result->updated_at)) ? $result->updated_at - $first : null,
+        'audio_s' => $result->meta->audio_duration_s ?? null,
+    ]);
+}
+
 foreach ($pending as $v => $job_id) {
     $result = asr_get($job_id);
+    if (in_array($result->status, ['done', 'error'])) log_job_end($v, $result);
     error_log("pending {$v} ({$job_id}): {$result->status}" . ($result->stage ? " stage:{$result->stage}" : ''));
     if ($result->status === 'done') {
         if (!empty_result_retry($v, $result)) {
+            $is_history = json_decode(@file_get_contents($ivod_dir . "/ivod-asr-jobs/{$v}.json"))->history ?? false;
             save_transcript($v, $result);
+            // 歷史影片：import-ivod 平常只看最近 7 天，要指定編號才會把新逐字稿推進 ivod-data 與 ES（features 加 ai-transcript），
+            // 之後 3hr cron 的 align-speech-time 才會拿它對公報發言時間
+            if ($is_history) {
+                system(sprintf('only_ids=%d nice php %s > /dev/null 2>&1', $v, escapeshellarg(__DIR__ . '/import-ivod.php')));
+                error_log("history {$v}: 已匯入 ES");
+            }
             @unlink($ivod_dir . "/wav/{$v}.wav.asr-empty");
         }
         unset($pending[$v]);
@@ -202,12 +296,17 @@ foreach ($pending as $v => $job_id) {
 $max_full_id = intval(file_get_contents($ivod_dir . '/current-full-id'));
 $clips = [];
 $fulls = [];
+$history = [];
 foreach (glob($ivod_dir . '/wav/*.wav') ?: [] as $wav_file) {
     $v = intval(basename($wav_file, '.wav'));
     if (file_exists($ivod_dir . "/ivod-transcript/{$v}.json")) continue;
     if (file_exists($ivod_dir . "/ivod-asr-jobs/{$v}.json")) continue;
     if ($v <= $max_full_id) {
-        $fulls[] = $v;
+        if (is_history_ivod($v)) {
+            $history[] = $v;
+        } else {
+            $fulls[] = $v;
+        }
     } else {
         $clips[] = $v;
     }
@@ -216,6 +315,22 @@ rsort($clips); // 最新的優先
 rsort($fulls);
 $slots = max(0, 3 - count($pending));
 $to_submit = array_slice(array_merge($clips, $fulls), 0, $slots);
+$history_submit = [];
+if ($history and count($to_submit) < $slots) {
+    rsort($history);
+    [$cap, $why] = history_cap();
+    $history_pending = 0;
+    foreach ($pending as $pv => $_) {
+        $info = json_decode(@file_get_contents($ivod_dir . "/ivod-asr-jobs/{$pv}.json"));
+        if ($info->history ?? false) $history_pending++;
+    }
+    $n = min($slots - count($to_submit), max(0, $cap - $history_pending));
+    $history_submit = array_slice($history, 0, $n);
+    if (!$history_submit and $why and $why !== '非放假日') {
+        error_log("歷史 wav " . count($history) . " 支等待中：{$why}");
+    }
+    $to_submit = array_merge($to_submit, $history_submit);
+}
 
 $new_jobs = [];
 foreach ($to_submit as $v) {
@@ -230,6 +345,7 @@ foreach ($to_submit as $v) {
     $job = asr_submit($wav_name);
     if (empty($job->job_id)) {
         error_log("submit failed for {$v}: " . json_encode($job));
+        asr_log(['v' => $v, 'history' => in_array($v, $history_submit), 'status' => 'submit_fail', 'code' => $job->http_code ?? null, 'at' => time()]);
         @unlink($asr_path);
         continue;
     }
@@ -238,6 +354,7 @@ foreach ($to_submit as $v) {
         'job_id' => $job->job_id,
         'v' => $v,
         'submitted_at' => time(),
+        'history' => in_array($v, $history_submit),
     ]));
     $new_jobs[$v] = $job->job_id;
     error_log("submitted {$v}: {$job->job_id}");
