@@ -136,7 +136,7 @@ QUEUE_ORDER = 'no-ai-first'
 # whisper-transcript.php 只在放假日把這些歷史 wav 送 asr-tool（見那邊的說明），做完就刪 wav。不另外向立法院下載。
 # 歷史 wav 總量上限 20GB（infra），超過就先不抽；抽 wav 用 nice 19＋ionice -c3，load1 > 25 或全站降速時暫停，降到 20 以下再繼續
 WAV_DIR = os.path.join(HERE, 'wav')
-WAV_MAX_GB = 20
+WAV_MAX_GB = 60   # 暫存在 /srv/scratch-20t/lyapi-ivod，infra 給 video-cache 100、wav 60、wav-cache 20GB
 
 
 def wav_gb():
