@@ -3,6 +3,7 @@
 if (!getenv('mode')) putenv('mode=clip');
 include(__DIR__ . '/../../init.inc.php');
 include(__DIR__ . '/../../imports/ivod/IVodParser.php');
+include(__DIR__ . '/../../imports/ivod/clip-from-full.php');
 
 $ivod_dir = __DIR__ . '/../../imports/ivod';
 
@@ -316,6 +317,7 @@ $max_clip = in_array($mode, ['clip', 'both']) ? 10 : 0;
 $max_full = in_array($mode, ['full', 'both']) ? 1 : 0;
 $c_clip = 0;
 $c_full = 0;
+$c_slice = 0;
 
 // Clip：從 169400 往後掃
 $max_v = intval(file_get_contents($ivod_dir . '/current-id'));
@@ -333,7 +335,23 @@ for ($v = 169400; $v <= $max_v; $v++) {
     $ivod = IVodParser::parseHTML($v, file_get_contents($html));
     if (strtotime($ivod->start_time) < $endtime) continue;
 
-    error_log("Clip {$v}: {$ivod->委員名稱} {$ivod->影片長度}");
+    // 2026-12-26 起 Clip 不下載、不跑 ASR：從涵蓋它的 Full 的逐字稿和 pyannote 剪出來（見 imports/ivod/clip-from-full.php）。
+    // 找得到 Full 但 Full 還沒轉錄完就等（最多 3 天）；沒有涵蓋它的 Full（約 1.5%）等 1 天，都還是不行才照舊下載 Clip 自己跑 ASR
+    try {
+        $slice = clip_from_full($v);
+    } catch (Throwable $e) {
+        error_log("Clip {$v} 從 Full 剪失敗: " . $e->getMessage());
+        $slice = 'no_full';
+    }
+    if ($slice === 'done') {
+        $c_slice++;
+        continue;
+    }
+    $age = time() - strtotime($ivod->end_time ?: $ivod->start_time);
+    if ($slice === 'wait' and $age < 3 * 86400) continue;
+    if ($slice === 'no_full' and $age < 86400) continue;
+
+    error_log("Clip {$v}: {$ivod->委員名稱} {$ivod->影片長度}（{$slice}，改下載 Clip）");
     try {
         download_ivod_to_wav($v, 'Clip', $ivod_dir . "/wav/{$k}.wav", $proxy_urls);
         @unlink($ivod_dir . "/wav/{$k}.wav.failed");
@@ -383,4 +401,4 @@ if ($c_full < $max_full) {
     }
 }
 
-error_log("done: clip={$c_clip} full={$c_full}");
+error_log("done: clip={$c_clip} full={$c_full} slice={$c_slice}");
