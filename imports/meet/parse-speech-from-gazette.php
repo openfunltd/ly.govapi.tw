@@ -49,6 +49,33 @@ $hearing_by_map = function($agenda_id) use ($hearing_map) {
     return $obj;
 };
 
+// 發言紀錄索引的頁碼跟公報目錄對不上時（例：1137115 院會-11-1-22 續冊，索引寫「警察人員人事條例…」30～88 頁，
+// 目錄的 1137115_00002 寫 30～151 頁；同一冊好幾個案子的目錄頁碼都拉到冊尾），改在同一冊公報裡找頁碼範圍涵蓋
+// 索引起始頁、案由也對得上的目錄項目。案由比「─」前面那段（去掉開頭的「討論事項」等標題）：開頭相同至少 4 個字，
+// 或索引的前 10 個字出現在目錄案由裡（委員會的目錄案由前面多了「○○委員會會議」）；最高分要唯一，否則不連。
+// 只看頁碼會連錯：索引起始頁常剛好是前一案目錄的結束頁（例：10510401 院會-9-2-15 的「修正證券交易稅條例」會被連到「住宅法」）。
+// 2026-12-26 試算 89 筆沒連上的紀錄：連上 48 筆（新增 35 份文件，多數是第 9 屆），其餘照舊
+$match_by_page = function ($speech, $agendas) {
+    $ps = intval($speech->page_start ?? 0);
+    if (!$ps) return null;
+    $head = fn($s) => preg_replace('#^(討論事項|報告事項|施政質詢|質詢事項)(?=.)#u', '', preg_replace('#\s+#u', '', explode('─', (string)$s)[0]));
+    $want = $head($speech->content ?? '');
+    $scores = [];
+    foreach ($agendas as $a) {
+        if ($a->gazette_id != $speech->gazette_id or !$a->agenda_lcidc_ids) continue;
+        if (intval($a->pageStart) > $ps or $ps > intval($a->pageEnd)) continue;
+        $got = $head($a->subject ?? '');
+        $n = 0;
+        while ($n < mb_strlen($want) and $n < mb_strlen($got) and mb_substr($want, $n, 1) === mb_substr($got, $n, 1)) $n ++;
+        if (mb_strlen($want) >= 10 and mb_strpos($got, mb_substr($want, 0, 10)) !== false) $n = max($n, 10);
+        $scores[] = [$n, $a];
+    }
+    usort($scores, fn($x, $y) => $y[0] <=> $x[0]);
+    if (!$scores or $scores[0][0] < 4) return null;
+    if (count($scores) > 1 and $scores[1][0] == $scores[0][0]) return null;
+    return $scores[0][1];
+};
+
 $start = date('Y');
 for ($y = $start; $y >= 2012; $y --) {
     if (getenv('year') and $y < getenv('year')) {
@@ -166,11 +193,12 @@ for ($y = $start; $y >= 2012; $y --) {
                 }
             }
             $agenda_id = "{$speech->gazette_id}_{$speech->page_start}_{$speech->page_end}";
-            if (isset($agendas[$agenda_id])) {
-                $covered_agendas[$agendas[$agenda_id]->agenda_id] = true;
-                $speech->agenda_id = $agendas[$agenda_id]->agenda_id;
-                $speech->agenda_lcidc_ids = $agendas[$agenda_id]->agenda_lcidc_ids;
-                $speech->meetingDate = $agendas[$agenda_id]->meetingDate;
+            $hit_agenda = $agendas[$agenda_id] ?? $match_by_page($speech, $agendas);
+            if ($hit_agenda) {
+                $covered_agendas[$hit_agenda->agenda_id] = true;
+                $speech->agenda_id = $hit_agenda->agenda_id;
+                $speech->agenda_lcidc_ids = $hit_agenda->agenda_lcidc_ids;
+                $speech->meetingDate = $hit_agenda->meetingDate;
             } else {
                 error_log("找不到議程 {$agenda_id}");
             }
