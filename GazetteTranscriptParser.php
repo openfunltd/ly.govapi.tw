@@ -673,7 +673,9 @@ class GazetteTranscriptParser
             foreach (array_slice($ret->blocks, 1, 5) as $blk) {
                 foreach (array_slice($blk, 0, 8) as $l) {
                     $t = preg_replace('/[\s　]/u', '', $l);
-                    if (preg_match('#^時間[:：]?(.*)$#u', $t, $matches) and ($d = self::rocDate($matches[1]))) {
+                    // 不接受「時間：」：續冊裡夾的協商結論、公文也有「時間：114年12月16日…」（1150106_00005 因此被連到前一次會議）；
+                    // 會議紀錄的時間行寫「時　　間　中華民國…」，沒有冒號
+                    if (preg_match('#^時間(?![:：])(.*)$#u', $t, $matches) and ($d = self::rocDate($matches[1]))) {
                         $ret->date = $d;
                         break 2;
                     }
