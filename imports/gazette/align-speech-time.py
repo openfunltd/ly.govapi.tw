@@ -93,7 +93,7 @@ def clean(s):
 
 def load_full(vid):
     """ivod-data/{id}.json → (開始時間 epoch, whisperx 句子)；沒有逐字稿回傳 None"""
-    path = os.path.join(IVOD_DIR, 'ivod-data', f'{vid}.json')
+    path = os.path.join(IVOD_DIR, 'ivod-data', f'full-{vid}.json')   # 本地檔名用 IVOD 代碼；這裡只有 Full
     if not os.path.exists(path):
         return None
     d = json.load(open(path))
@@ -411,7 +411,7 @@ def speech_docs(lcidc):
 def signature(state, vids):
     parts = [VERSION, state.get('md5'), state.get('version')]
     for v in sorted(vids):
-        f = os.path.join(IVOD_DIR, 'ivod-transcript', f'{v}.json')
+        f = os.path.join(IVOD_DIR, 'ivod-transcript', f'full-{v}.json')
         parts.append([v, int(os.path.getmtime(f)) if os.path.exists(f) else 0])
     return hashlib.md5(json.dumps(parts).encode()).hexdigest()
 

@@ -47,7 +47,7 @@ function get_m3u8($video_id, $type) {
 
 function download_wav($video_id, $type, $wav_path, $proxy_urls) {
     global $ivod_dir;
-    $cache_dir = $ivod_dir . '/wav-cache/' . $video_id;
+    $cache_dir = $ivod_dir . '/wav-cache/' . IVodParser::key($type, $video_id);
     if (!file_exists($cache_dir)) mkdir($cache_dir, 0777, true);
     try {
         [$m3u8_url, $ts_list] = get_m3u8($video_id, $type);
@@ -99,10 +99,8 @@ function download_wav($video_id, $type, $wav_path, $proxy_urls) {
 // 主流程
 // ──────────────────────────────────────────────
 
-$max_full_id = intval(file_get_contents($ivod_dir . '/current-full-id'));
-
-$all_ids = array_map(fn($f) => intval(basename($f, '.json')), glob($ivod_dir . '/ivod-transcript/*.json') ?: []);
-rsort($all_ids);
+$all_ids = array_values(array_filter(array_map(fn($f) => basename($f, '.json'), glob($ivod_dir . '/ivod-transcript/*.json') ?: []), fn($k) => IVodParser::parseKey($k) and !ctype_digit($k)));   // IVOD 代碼
+usort($all_ids, fn($a, $b) => IVodParser::parseKey($b)[1] <=> IVodParser::parseKey($a)[1]);
 
 $downloaded = 0;
 foreach ($all_ids as $v) {
@@ -112,13 +110,13 @@ foreach ($all_ids as $v) {
     if (file_exists($wav_path) || file_exists($wav_path . '.tmp')) continue;  // 已在下載中或等處理
     if (!file_exists($ivod_dir . "/html/{$v}.html")) continue;
 
-    $type = $v <= $max_full_id ? 'Full' : 'Clip';
+    [$type, $num] = IVodParser::parseKey($v);
     $html = file_get_contents($ivod_dir . "/html/{$v}.html");
-    $ivod = IVodParser::parseHTML($v, $html, $type);
+    $ivod = IVodParser::parseHTML($num, $html, $type);
     error_log("[{$v}] downloading {$type} {$ivod->start_time}...");
 
     try {
-        download_wav($v, $type, $wav_path, $proxy_urls);
+        download_wav($num, $type, $wav_path, $proxy_urls);
         error_log("[{$v}] WAV ready: " . round(filesize($wav_path) / 1024 / 1024, 1) . ' MB');
         $downloaded++;
     } catch (Exception $e) {

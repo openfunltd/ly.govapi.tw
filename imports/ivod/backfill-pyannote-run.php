@@ -53,7 +53,7 @@ function get_m3u8($video_id, $type) {
 
 function download_wav($video_id, $type, $wav_path, $proxy_urls) {
     global $ivod_dir;
-    $cache_dir = $ivod_dir . '/wav-cache/' . $video_id;
+    $cache_dir = $ivod_dir . '/wav-cache/' . IVodParser::key($type, $video_id);
     if (!file_exists($cache_dir)) mkdir($cache_dir, 0777, true);
     try {
         [$m3u8_url, $ts_list] = get_m3u8($video_id, $type);
@@ -134,14 +134,13 @@ function save_pyannote($v, $job_result) {
 
 function run_batch($todo, $proxy_urls) {
     global $ivod_dir, $asr_input, $batch;
-    $max_full_id = intval(file_get_contents($ivod_dir . '/current-full-id'));
     $ready_wavs = [];
     $inflight   = [];
 
     foreach ($todo as $v) {
-        $type     = $v <= $max_full_id ? 'Full' : 'Clip';
+        [$type, $num] = IVodParser::parseKey($v);   // $v 是 IVOD 代碼
         $html     = file_get_contents($ivod_dir . "/html/{$v}.html");
-        $ivod     = IVodParser::parseHTML($v, $html, $type);
+        $ivod     = IVodParser::parseHTML($num, $html, $type);
         $wav_path = sys_get_temp_dir() . "/ivod-bf-{$v}.wav";
 
         // 提交上一批
@@ -243,15 +242,16 @@ error_log("backfill-pyannote-run: start (batch={$batch})");
 
 while (true) {
     // 每輪重新掃描（新影片可能加進來）
-    $all_ids = array_map(fn($f) => intval(basename($f, '.json')), glob($ivod_dir . '/ivod-transcript/*.json') ?: []);
-    rsort($all_ids);
+    $all_ids = array_values(array_filter(array_map(fn($f) => basename($f, '.json'), glob($ivod_dir . '/ivod-transcript/*.json') ?: []), fn($k) => IVodParser::parseKey($k) and !ctype_digit($k)));   // IVOD 代碼
+    usort($all_ids, fn($a, $b) => IVodParser::parseKey($b)[1] <=> IVodParser::parseKey($a)[1]);
 
     $todo = [];
     foreach ($all_ids as $v) {
         if (count($todo) >= $batch) break;
         // 第11屆（2024-02-01）以前不處理：Full < 15664，Clip < 149103
-        if ($v <= $max_full_id && $v < 15664) continue;
-        if ($v > $max_full_id  && $v < 149103) continue;
+        [$t, $n] = IVodParser::parseKey($v);
+        if ($t === 'Full' && $n < 15664) continue;
+        if ($t === 'Clip' && $n < 149103) continue;
         if (file_exists($ivod_dir . "/ivod-pyannote/{$v}.json")) continue;
         if (!file_exists($ivod_dir . "/html/{$v}.html")) continue;
         $todo[] = $v;

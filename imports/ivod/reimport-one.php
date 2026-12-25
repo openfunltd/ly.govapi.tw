@@ -7,13 +7,14 @@ include(__DIR__ . '/../../init.inc.php');
 include(__DIR__ . '/IVodParser.php');
 include(__DIR__ . '/../../imports/Importer.php');
 
-$v = intval($argv[1] ?? 0);
+// 只處理 Clip：參數是 clip-{編號} 或 Clip 的編號
+$v = intval(preg_replace('#^clip-#', '', $argv[1] ?? ''));
 if ($v <= 0) {
-    fwrite(STDERR, "Usage: php reimport-one.php <clip_id>\n");
+    fwrite(STDERR, "Usage: php reimport-one.php <clip-編號>\n");
     exit(1);
 }
 
-$html_target = __DIR__ . "/html/{$v}.html";
+$html_target = __DIR__ . "/html/clip-{$v}.html";
 if (!file_exists($html_target)) {
     fwrite(STDERR, "HTML not found: $html_target\n");
     exit(1);
@@ -30,7 +31,7 @@ if (!$ivod = IVodParser::checkMeetFromIVOD($ivod, $error_name)) {
 }
 $ivod->features = [];
 
-$ivod_target_file = __DIR__ . "/ivod-data/{$v}.json";
+$ivod_target_file = __DIR__ . "/ivod-data/clip-{$v}.json";
 $old_json = file_exists($ivod_target_file) ? file_get_contents($ivod_target_file) : 'null';
 $new_json = json_encode($ivod, JSON_UNESCAPED_UNICODE);
 
@@ -42,7 +43,7 @@ if ($new_json === $old_json) {
 file_put_contents($ivod_target_file, $new_json);
 echo "Wrote $ivod_target_file\n";
 
-Elastic::dbBulkInsert('ivod', $ivod->id, $ivod);
+Elastic::dbBulkInsert('ivod', $ivod->key, $ivod);
 Elastic::dbBulkCommit();
 echo "DB updated for ivod id={$ivod->id}\n";
 
@@ -51,7 +52,7 @@ Importer::addImportLog([
     'group' => 'ivod',
     'message' => sprintf("手動重新匯入 ivod: %s", $ivod->id),
     'data' => json_encode([
-        'ivod_id' => $ivod->id,
+        'ivod_id' => $ivod->key,
         '委員名稱' => $ivod->{'委員名稱'},
         'meet_id' => $ivod->meet->id,
         '會議名稱' => $ivod->{'會議名稱'},

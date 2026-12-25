@@ -214,7 +214,8 @@ function save_transcript($v, $job_result) {
 
 $pending = [];
 foreach (glob($ivod_dir . '/ivod-asr-jobs/*.json') ?: [] as $f) {
-    $v = intval(basename($f, '.json'));
+    $v = basename($f, '.json');          // IVOD 代碼 full-…／clip-…（見 IVodParser::key）
+    if (!IVodParser::parseKey($v) or ctype_digit($v)) continue;
     $info = json_decode(file_get_contents($f));
     // 送出超過 3 小時還沒完成的 job 視為卡住：丟掉 job 檔（wav 還在，下一輪會重送）
     if (($info->submitted_at ?? time()) < time() - 3 * 3600) {
@@ -274,7 +275,7 @@ foreach ($pending as $v => $job_id) {
             // 歷史影片：import-ivod 平常只看最近 7 天，要指定編號才會把新逐字稿推進 ivod-data 與 ES（features 加 ai-transcript），
             // 之後 3hr cron 的 align-speech-time 才會拿它對公報發言時間
             if ($is_history) {
-                system(sprintf('only_ids=%d nice php %s > /dev/null 2>&1', $v, escapeshellarg(__DIR__ . '/import-ivod.php')));
+                system(sprintf('only_ids=%s nice php %s > /dev/null 2>&1', escapeshellarg($v), escapeshellarg(__DIR__ . '/import-ivod.php')));
                 error_log("history {$v}: 已匯入 ES");
             }
             @unlink($ivod_dir . "/wav/{$v}.wav.asr-empty");
@@ -293,15 +294,16 @@ foreach ($pending as $v => $job_id) {
 // 一支 3～5 小時的 Full 要跑幾十分鐘，開會日幾十支 Clip 會全部排在它後面。
 // ──────────────────────────────────────────────
 
-$max_full_id = intval(file_get_contents($ivod_dir . '/current-full-id'));
 $clips = [];
 $fulls = [];
 $history = [];
 foreach (glob($ivod_dir . '/wav/*.wav') ?: [] as $wav_file) {
-    $v = intval(basename($wav_file, '.wav'));
+    $v = basename($wav_file, '.wav');    // IVOD 代碼
+    $p = IVodParser::parseKey($v);
+    if (!$p or ctype_digit($v)) continue;
     if (file_exists($ivod_dir . "/ivod-transcript/{$v}.json")) continue;
     if (file_exists($ivod_dir . "/ivod-asr-jobs/{$v}.json")) continue;
-    if ($v <= $max_full_id) {
+    if ($p[0] === 'Full') {
         if (is_history_ivod($v)) {
             $history[] = $v;
         } else {
@@ -311,13 +313,15 @@ foreach (glob($ivod_dir . '/wav/*.wav') ?: [] as $wav_file) {
         $clips[] = $v;
     }
 }
-rsort($clips); // 最新的優先
-rsort($fulls);
+// 最新的優先（代碼是字串，依編號排）
+$by_num_desc = fn($a, $b) => IVodParser::parseKey($b)[1] <=> IVodParser::parseKey($a)[1];
+usort($clips, $by_num_desc);
+usort($fulls, $by_num_desc);
 $slots = max(0, 3 - count($pending));
 $to_submit = array_slice(array_merge($clips, $fulls), 0, $slots);
 $history_submit = [];
 if ($history and count($to_submit) < $slots) {
-    rsort($history);
+    usort($history, $by_num_desc);
     [$cap, $why] = history_cap();
     $history_pending = 0;
     foreach ($pending as $pv => $_) {

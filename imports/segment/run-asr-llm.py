@@ -78,7 +78,7 @@ def day_ivods(since):
     except Exception:
         cache = {}
     out, changed = {}, False
-    for fn in glob.glob(os.path.join(HERE, "..", "ivod", "ivod-data", "*.json")):
+    for fn in glob.glob(os.path.join(HERE, "..", "ivod", "ivod-data", "full-*.json")):   # 檔名是 IVOD 代碼；這裡只用 Full
         key, mt = os.path.basename(fn), os.path.getmtime(fn)
         c = cache.get(key)
         if not c or c[0] != mt:
@@ -93,7 +93,7 @@ def day_ivods(since):
         _, mid, date, st, en, wx = c
         if not mid or (date or "") < since:
             continue
-        out.setdefault((mid, date), []).append({"id": int(key[:-5]), "start": parse_t(st), "end": parse_t(en), "whisperx": wx})
+        out.setdefault((mid, date), []).append({"id": int(key[:-5].split("-")[-1]), "start": parse_t(st), "end": parse_t(en), "whisperx": wx})
     if changed:
         os.makedirs(os.path.dirname(IVOD_CACHE), exist_ok=True)
         json.dump(cache, open(IVOD_CACHE + ".tmp", "w"))

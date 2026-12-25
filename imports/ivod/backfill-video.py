@@ -121,7 +121,7 @@ def download(vid):
 
 
 def has_ai_transcript(vid):
-    f = os.path.join(HERE, 'ivod-transcript', f'{vid}.json')
+    f = os.path.join(HERE, 'ivod-transcript', f'full-{vid}.json')   # 混放 Full/Clip 的目錄用 IVOD 代碼（ivod_key.py）；mp4、frames 只有 Full，維持數字
     if not os.path.exists(f):
         return False
     try:
@@ -145,9 +145,9 @@ def wav_gb():
 
 def extract_wav(vid, deadline):
     mp4 = os.path.join(VDIR, f'{vid}.mp4')
-    wav = os.path.join(WAV_DIR, f'{vid}.wav')
+    wav = os.path.join(WAV_DIR, f'full-{vid}.wav')
     if (not os.path.exists(mp4) or has_ai_transcript(vid) or os.path.exists(wav)
-            or os.path.exists(os.path.join(HERE, 'ivod-asr-jobs', f'{vid}.json'))):
+            or os.path.exists(os.path.join(HERE, 'ivod-asr-jobs', f'full-{vid}.json'))):
         return False
     if wav_gb() > WAV_MAX_GB:
         return False
@@ -181,7 +181,7 @@ def queue(until):
             return q['ids']
     today = time.strftime('%F')
     rows = []
-    for f in glob.glob(os.path.join(HERE, 'ivod-data', '*.json')):
+    for f in glob.glob(os.path.join(HERE, 'ivod-data', 'full-*.json')):
         try:
             d = json.load(open(f, encoding='utf-8'))
         except ValueError:
@@ -219,7 +219,7 @@ def main():
         return run_continue(a)
     ids = list(a.ids)
     if a.date:
-        for f in glob.glob(os.path.join(HERE, 'ivod-data', '*.json')):
+        for f in glob.glob(os.path.join(HERE, 'ivod-data', 'full-*.json')):
             try:
                 d = json.load(open(f, encoding='utf-8'))
             except ValueError:

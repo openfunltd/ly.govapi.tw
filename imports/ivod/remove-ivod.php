@@ -4,9 +4,9 @@ include(__DIR__ . '/../../init.inc.php');
 include(__DIR__ . '/IVodParser.php');
 include(__DIR__ . '/../../imports/Importer.php');
 
-$id = $_SERVER['argv'][1];
+$id = IVodParser::normalizeKey($_SERVER['argv'][1] ?? '');   // IVOD 代碼 full-…／clip-…
 if (!$id) {
-    throw new Exception("Usage php remove-ivod.php <id>");
+    throw new Exception("Usage php remove-ivod.php <full-…|clip-…>");
 }
 
 $html_target = __DIR__ . "/html/{$id}.html";

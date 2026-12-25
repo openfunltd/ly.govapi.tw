@@ -38,6 +38,8 @@ upsert-reader-embed.py
   python3 upsert-reader-embed.py                   # 正式 upsert
 """
 import argparse, base64, glob, json, os, re, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import ivod_key  # noqa: E402  IVOD 代碼；本地檔名用代碼，程式裡的 vid 都是代碼字串
 from datetime import date
 from collections import defaultdict
 
@@ -248,13 +250,21 @@ def upsert_to_es(cfg, doc_id, label, new_clips, dry_run):
     else:
         recent, count = [], 0
 
-    existing_ids = {c['ivod_id'] for c in recent}
+    # 去重看 IVOD 代碼（Full 和 Clip 編號會撞號）：ivod_id 仍存數字（mapping 是 integer），另存 ivod_key；
+    # 2026-12-25 以前的舊紀錄沒有 ivod_key，用舊規則（< 50000 是 Full）推，當時沒有撞號
+    def _k(c):
+        return c.get('ivod_key') or ivod_key.normalize(c['ivod_id'])
+    for c in recent:
+        c['ivod_key'] = _k(c)
+    existing_ids = {c['ivod_key'] for c in recent}
     added = 0
     for clip in new_clips:
-        if clip['ivod_id'] in existing_ids:
+        k = _k(clip)
+        clip['ivod_key'], clip['ivod_id'] = k, ivod_key.num(k)
+        if k in existing_ids:
             continue
         recent.append(clip)
-        existing_ids.add(clip['ivod_id'])
+        existing_ids.add(k)
         added += 1
     count += added
 
@@ -281,7 +291,7 @@ def upsert_to_es(cfg, doc_id, label, new_clips, dry_run):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('vid', nargs='?', type=int, help='只處理單支影片（測試用，只印偵測結果不分群）')
+    ap.add_argument('vid', nargs='?', type=ivod_key.normalize, help='只處理單支影片（IVOD 代碼 full-…，測試用，只印偵測結果不分群）')
     ap.add_argument('--dry-run', action='store_true')
     args = ap.parse_args()
 
@@ -306,11 +316,9 @@ def main():
     print(f'ES 既有 reader doc: {len(seeds)} 個 ({[s["label"] for s in seeds]})')
 
     ids = []
-    for f in glob.glob(f'{IVOD_DIR}/ivod-pyannote/*.json'):
-        name = os.path.basename(f)[:-5]
-        if name.isdigit() and len(name) <= 5:
-            ids.append(int(name))
-    ids.sort()
+    for f in glob.glob(f'{IVOD_DIR}/ivod-pyannote/full-*.json'):
+        ids.append(os.path.basename(f)[:-5])
+    ids.sort(key=ivod_key.num)
 
     all_samples = []
     n_videos = 0

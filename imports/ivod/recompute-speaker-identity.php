@@ -28,7 +28,8 @@ putenv('https_proxy');
 $ivod_dir = __DIR__;
 $limit    = intval(getenv('limit') ?: 0);
 $dry_run  = (bool)getenv('dry_run');
-$only_ids = getenv('only_ids') ? array_map('intval', explode(',', getenv('only_ids'))) : null;
+// only_ids=full-17941,clip-172000：IVOD 代碼（舊的純數字依 IVodParser::parseKey 判斷）
+$only_ids = getenv('only_ids') ? array_values(array_filter(array_map(fn($k) => IVodParser::normalizeKey(trim($k)), explode(',', getenv('only_ids'))))) : null;
 $done = $updated = $skipped = $errors = 0;
 
 function identify_speaker($embedding_b64, $term = 11) {
@@ -39,7 +40,7 @@ function identify_speaker($embedding_b64, $term = 11) {
 
 $since = getenv('since') ?: null;  // since=2026-07-01：只重算會議日期在這之後的（cron 用，公報到了補 is_chair／新聲紋）
 $must = [['exists' => ['field' => 'transcript.speakers']]];
-if ($only_ids) $must[] = ['terms' => ['id' => $only_ids]];
+if ($only_ids) $must[] = ['terms' => ['key' => $only_ids]];
 if ($since)    $must[] = ['range' => ['date' => ['gte' => $since]]];
 $query = count($must) > 1 ? ['bool' => ['must' => $must]] : $must[0];
 
@@ -50,8 +51,8 @@ while (true) {
     $body = [
         'size'    => 100,
         'query'   => $query,
-        'sort'    => [['id' => 'asc']],
-        '_source' => ['id', 'meet', 'date', 'transcript'],
+        'sort'    => [['id' => 'asc'], ['key' => 'asc']],   // Full 和 Clip 的 id 會撞號，加 key 才不會在 search_after 漏掉
+        '_source' => ['id', 'key', 'type', 'meet', 'date', 'transcript'],
     ];
     if ($search_after) $body['search_after'] = $search_after;
 
@@ -65,7 +66,7 @@ while (true) {
         $search_after = $hit->sort;
 
         $ivod = $hit->_source;
-        $v = $ivod->id;
+        $v = $ivod->key ?? IVodParser::key($ivod->type, $ivod->id);   // IVOD 代碼：本地檔名、ES _id
         $speakers = $ivod->transcript->speakers ?? [];
         $pyannote_segs = $ivod->transcript->pyannote ?? [];
         if (!$speakers || !$pyannote_segs) { $skipped++; continue; }

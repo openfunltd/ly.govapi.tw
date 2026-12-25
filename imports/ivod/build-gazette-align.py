@@ -25,6 +25,8 @@ build-gazette-align.py
 """
 
 import json, re, sys, glob, os
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import ivod_key  # noqa: E402
 from datetime import datetime, timedelta
 from difflib import SequenceMatcher
 
@@ -363,16 +365,16 @@ if __name__ == '__main__':
 
     if len(sys.argv) > 1:
         # 單筆模式
-        vid = int(sys.argv[1])
+        vid = ivod_key.normalize(sys.argv[1])   # IVOD 代碼（clip-…）；本地檔名都用代碼
         ok, msg = process(vid)
         print(f'{"OK" if ok else "SKIP"} {vid}: {msg}')
         sys.exit(0)
 
     # 批次模式：掃描所有有 gazette 的 ID
     gazette_ids = sorted(
-        int(os.path.basename(f).replace('.json', ''))
-        for f in glob.glob(f'{IVOD_DIR}/ivod-gazette/*.json')
-    )
+        (os.path.basename(f)[:-5] for f in glob.glob(f'{IVOD_DIR}/ivod-gazette/*.json')
+         if ivod_key.parse(os.path.basename(f)[:-5]) and not os.path.basename(f)[:-5].isdigit()),
+        key=ivod_key.num)
 
     done = skipped = errors = 0
     for vid in gazette_ids:

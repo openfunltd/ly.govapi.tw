@@ -152,16 +152,18 @@ def ivod_days(since, meet=None):
     for iid, (mt, mid, typ, date, wx) in T.ivod_index().items():
         if not mid or not date or date < since or (meet and mid != meet):
             continue
+        # iid 是 IVOD 代碼（full-…／clip-…）；這裡依種類分開放，存數字（speech_ai 的 video.ivod_id、ai-{編號}-{秒} 只有 Full）
         if typ == "Full" and wx:
-            full[(mid, date)].append(int(iid))
+            full[(mid, date)].append(int(iid.split("-")[-1]))
         elif typ == "Clip":
-            clip[(mid, date)].append(int(iid))
+            clip[(mid, date)].append(int(iid.split("-")[-1]))
     return full, clip
 
 
-def raw_ivod(iid):
+def raw_ivod(iid, typ="full"):
+    """iid：IVOD 編號（數字），typ：full／clip（本地檔名是 IVOD 代碼）"""
     try:
-        return json.load(open(os.path.join(T.IVOD_DATA, f"{iid}.json"), encoding="utf-8"))
+        return json.load(open(os.path.join(T.IVOD_DATA, f"{typ}-{iid}.json"), encoding="utf-8"))
     except Exception:
         return None
 
@@ -195,7 +197,7 @@ def rows_final(meet_id, date, version):
 
 def rows_asr(full_ids, clip_ids):
     """AI 轉錄：跟 lymeet TranscriptHelper::build 同一套（句子配重疊最多的 pyannote 語者，連續同一語者併一則）"""
-    clips = [c for c in (raw_ivod(i) for i in clip_ids) if c]
+    clips = [c for c in (raw_ivod(i, "clip") for i in clip_ids) if c]
     out = []
     for iid in sorted(full_ids):
         d = raw_ivod(iid)
@@ -356,7 +358,7 @@ def main():
         if fv and any(p.get("date") == date for p in final_paragraphs(mid, fv[0])):
             plan[f"{mid}|{date}"] = ("AI修正", fv[0], f"{fv[0]}@{fv[1]}")
         else:
-            mt = max(os.path.getmtime(os.path.join(T.IVOD_DATA, f"{i}.json")) for i in ids + clip.get((mid, date), []))
+            mt = max(os.path.getmtime(os.path.join(T.IVOD_DATA, f)) for f in [f"full-{i}.json" for i in ids] + [f"clip-{i}.json" for i in clip.get((mid, date), [])])
             plan[f"{mid}|{date}"] = ("AI轉錄", "原始", f"原始@{sorted(ids)}@{int(mt)}")
     # 之前放過、這次範圍內已經不在清單上的（會議代碼改了、影片下架）也要清掉
     for k in list(state):

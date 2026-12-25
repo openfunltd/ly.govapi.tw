@@ -1319,9 +1319,13 @@ class LYLib
         return $agenda_htmlfile;
     }
 
-    public static function getIVODTranscript($ivod_id)
+    // $ivod_key：IVOD 代碼（full-17941／clip-172731，舊的純數字也可以，見 IVodParser::parseKey）
+    public static function getIVODTranscript($ivod_key)
     {
-        $url = sprintf("https://lydata.ronny-s3.click/ivod-transcript/%d.json", $ivod_id);
+        if (!class_exists('IVodParser')) include_once(__DIR__ . '/imports/ivod/IVodParser.php');
+        $ivod_key = IVodParser::normalizeKey($ivod_key);
+        if (!$ivod_key) return null;
+        $url = sprintf("https://lydata.ronny-s3.click/ivod-transcript/%s.json", $ivod_key);
         $obj = json_decode(file_get_contents($url));
         if (is_null($obj)) {
             return null;
@@ -1345,8 +1349,8 @@ class LYLib
     public static function getIVODGazette($ivod, $from_cache = false)
     {
         if ($from_cache) {
-            $ivod_id = $ivod->id;
-            $url = sprintf("https://lydata.ronny-s3.click/ivod-gazette/%d.json", $ivod_id);
+            if (!class_exists('IVodParser')) include_once(__DIR__ . '/imports/ivod/IVodParser.php');
+            $url = sprintf("https://lydata.ronny-s3.click/ivod-gazette/%s.json", $ivod->key ?? IVodParser::key($ivod->type, $ivod->id));
             $obj = json_decode(file_get_contents($url));
             if (is_null($obj)) {
                 return null;
@@ -1391,7 +1395,7 @@ class LYLib
             $ret->message = '篩選後找不到對應的公報';
             return $ret;
         }
-        if ($ivod->id == 153018) {
+        if ($ivod->id == 153018 && $ivod->type == 'Clip') {
             // https://ivod.ly.gov.tw/Play/Clip/1M/153018 # 前面先講了一堆話才開始質詢
             $ivod->start_time = '2024-05-27 11:02:00';
         }

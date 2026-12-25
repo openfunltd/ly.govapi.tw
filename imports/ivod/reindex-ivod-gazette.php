@@ -6,6 +6,7 @@
 //   limit=500 php reindex-ivod-gazette.php
 
 include(__DIR__ . '/../../init.inc.php');
+include(__DIR__ . '/IVodParser.php');
 
 $limit   = intval(getenv('limit') ?: 0);
 $done    = 0;
@@ -24,7 +25,8 @@ foreach ($files as $path) {
     if (empty($data->transcript->gazette)) { $skipped++; continue; }
 
     try {
-        Elastic::dbBulkInsert('ivod', $data->id, $data);
+        $data->key = $data->key ?? IVodParser::key($data->type, $data->id);   // ES _id 是 IVOD 代碼
+        Elastic::dbBulkInsert('ivod', $data->key, $data);
         $done++;
         if ($done % 500 === 0) {
             Elastic::dbBulkCommit();

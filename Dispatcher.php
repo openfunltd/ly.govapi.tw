@@ -1396,7 +1396,9 @@ class Dispatcher
     public static function ivod($params)
     {
         if (count($params) > 0) {
-            $ivod_id = $params[0];
+            // IVOD 代碼 full-{編號}／clip-{編號}；舊的純數字 < 50000 當 Full、其他當 Clip（見 IVodParser::parseKey）
+            if (!class_exists('IVodParser')) include_once(__DIR__ . '/imports/ivod/IVodParser.php');
+            $ivod_id = IVodParser::normalizeKey($params[0]) ?? $params[0];
             if (count($params) == 1) {
                 $obj = Elastic::dbQuery("/{prefix}ivod/_doc/" . urlencode($ivod_id));
                 if (isset($obj->found) && $obj->found) {

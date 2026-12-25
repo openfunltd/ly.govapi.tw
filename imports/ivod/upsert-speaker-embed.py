@@ -10,6 +10,8 @@ upsert-speaker-embed.py
 """
 
 import argparse, base64, glob, json, os, re, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import ivod_key  # noqa: E402  IVOD 代碼；本地檔名用代碼，程式裡的 vid 都是代碼字串
 from datetime import date, timedelta
 from collections import defaultdict
 
@@ -21,7 +23,6 @@ from requests.auth import HTTPBasicAuth
 
 IVOD_DIR     = os.path.dirname(os.path.abspath(__file__))
 TERM         = 11
-MAX_FULL_ID  = 17705
 CLIP_MIN_ID  = 149103   # 第 11 屆 Clip 起點
 MAX_RECENT   = 20       # recent_clips 最多保留幾筆
 QUALITY_THR  = 0.5
@@ -188,13 +189,21 @@ def upsert_to_es(cfg, doc_id, label, person_name, new_clips, total_count, dry_ru
         recent = []
         count  = 0
 
-    existing_ids = {c['ivod_id'] for c in recent}
+    # 去重看 IVOD 代碼（Full 和 Clip 編號會撞號）：ivod_id 仍存數字（mapping 是 integer），另存 ivod_key；
+    # 2026-12-25 以前的舊紀錄沒有 ivod_key，用舊規則（< 50000 是 Full）推，當時沒有撞號
+    def _k(c):
+        return c.get('ivod_key') or ivod_key.normalize(c['ivod_id'])
+    for c in recent:
+        c['ivod_key'] = _k(c)
+    existing_ids = {c['ivod_key'] for c in recent}
     added = 0
     for clip in new_clips:
-        if clip['ivod_id'] in existing_ids:
+        k = _k(clip)
+        clip['ivod_key'], clip['ivod_id'] = k, ivod_key.num(k)
+        if k in existing_ids:
             continue
         recent.append(clip)
-        existing_ids.add(clip['ivod_id'])
+        existing_ids.add(k)
         added += 1
 
     count += total_count
@@ -245,18 +254,15 @@ def main():
 
     # 找符合的 IVOD（Clip，第 11 屆）
     align_ids = set()
-    for f in glob.glob(f'{IVOD_DIR}/ivod-gazette-align/*.json'):
-        try: align_ids.add(int(os.path.basename(f).replace('.json', '')))
-        except: pass
+    for f in glob.glob(f'{IVOD_DIR}/ivod-gazette-align/clip-*.json'):
+        align_ids.add(os.path.basename(f)[:-5])
 
     pyann_ids = set()
-    for f in glob.glob(f'{IVOD_DIR}/ivod-pyannote/*.json'):
-        stem = os.path.basename(f).replace('.json', '')
-        try: pyann_ids.add(int(stem))
-        except: pass
+    for f in glob.glob(f'{IVOD_DIR}/ivod-pyannote/clip-*.json'):
+        pyann_ids.add(os.path.basename(f)[:-5])
 
-    common = sorted(align_ids & pyann_ids)
-    clip_ids = [v for v in common if v > MAX_FULL_ID and v >= CLIP_MIN_ID]
+    common = sorted(align_ids & pyann_ids, key=ivod_key.num)
+    clip_ids = [v for v in common if ivod_key.num(v) >= CLIP_MIN_ID]
 
     # 過濾日期
     target_ids = []

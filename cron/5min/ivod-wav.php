@@ -211,7 +211,7 @@ function keep_video($video_id, $mylist) {
 
 function download_ivod_to_wav($video_id, $type, $wav_path, $proxy_urls) {
     global $ivod_dir;
-    $cache_dir = $ivod_dir . '/wav-cache/' . $video_id;
+    $cache_dir = $ivod_dir . '/wav-cache/' . IVodParser::key($type, $video_id);
     // 另一個 process（cron 與手動 only_ids 同時跑）正在抓同一支：cache 目錄 10 分鐘內有動靜就讓給它
     if (file_exists($cache_dir) && (time() - filemtime($cache_dir)) < 600) {
         throw new Exception("another process is downloading {$video_id}");
@@ -264,7 +264,7 @@ function mark_failed($wav_path, $msg) {
 }
 // 下載中的判斷：ffmpeg 階段有 wav/{id}.wav.tmp，分段下載階段看 wav-cache/{id}/ 十分鐘內有無更新
 // （Clip 與 Full 兩支 cron 分開跑，避免交接時同一支影片被抓兩次；被殺掉留下的舊 cache 十分鐘後不再擋）
-function downloading($v) {
+function downloading($v) {    // $v：IVOD 代碼（full-…／clip-…）
     global $ivod_dir;
     if (file_exists($ivod_dir . "/wav/{$v}.wav.tmp")) return true;
     $cache = $ivod_dir . "/wav-cache/{$v}";
@@ -286,15 +286,15 @@ function recently_failed($wav_path) {
 
 if (getenv('only_ids')) {
     foreach (explode(',', getenv('only_ids')) as $v) {
-        $v = intval(trim($v));
-        if (!$v) continue;
+        // IVOD 代碼 full-…／clip-…（舊的純數字依 IVodParser::parseKey 判斷）
+        if (!$p = IVodParser::parseKey(trim($v))) continue;
+        [$type, $v] = $p;
+        $k = IVodParser::key($type, $v);
         // wav_dir：wav 寫到別的目錄（測試用，不會被 ASR 撿去跑）
-        $wav_path = (getenv('wav_dir') ?: $ivod_dir . '/wav') . "/{$v}.wav";
-        if (file_exists($wav_path)) { error_log("{$v}: wav 已存在，略過"); continue; }
-        $html = $ivod_dir . "/html/{$v}.html";
-        if (!file_exists($html)) { error_log("{$v}: html 不存在，略過"); continue; }
-        $max_full_id = intval(file_get_contents($ivod_dir . '/current-full-id'));
-        $type = $v <= $max_full_id ? 'Full' : 'Clip';
+        $wav_path = (getenv('wav_dir') ?: $ivod_dir . '/wav') . "/{$k}.wav";
+        if (file_exists($wav_path)) { error_log("{$k}: wav 已存在，略過"); continue; }
+        $html = $ivod_dir . "/html/{$k}.html";
+        if (!file_exists($html)) { error_log("{$k}: html 不存在，略過"); continue; }
         error_log("{$type} {$v}: 開始下載");
         try {
             download_ivod_to_wav($v, $type, $wav_path, $proxy_urls);
@@ -322,24 +322,25 @@ $max_v = intval(file_get_contents($ivod_dir . '/current-id'));
 for ($v = 169400; $v <= $max_v; $v++) {
     if ($c_clip >= $max_clip) break;
 
-    $html = $ivod_dir . "/html/{$v}.html";
+    $k = "clip-{$v}";   // IVOD 代碼（IVodParser::key）
+    $html = $ivod_dir . "/html/{$k}.html";
     if (!file_exists($html)) continue;
-    if (file_exists($ivod_dir . "/ivod-transcript/{$v}.json")) continue;
-    if (file_exists($ivod_dir . "/wav/{$v}.wav")) continue;
-    if (downloading($v)) continue;
-    if (recently_failed($ivod_dir . "/wav/{$v}.wav")) continue;
+    if (file_exists($ivod_dir . "/ivod-transcript/{$k}.json")) continue;
+    if (file_exists($ivod_dir . "/wav/{$k}.wav")) continue;
+    if (downloading($k)) continue;
+    if (recently_failed($ivod_dir . "/wav/{$k}.wav")) continue;
 
     $ivod = IVodParser::parseHTML($v, file_get_contents($html));
     if (strtotime($ivod->start_time) < $endtime) continue;
 
     error_log("Clip {$v}: {$ivod->委員名稱} {$ivod->影片長度}");
     try {
-        download_ivod_to_wav($v, 'Clip', $ivod_dir . "/wav/{$v}.wav", $proxy_urls);
-        @unlink($ivod_dir . "/wav/{$v}.wav.failed");
-        error_log("Clip {$v} done: " . round(filesize($ivod_dir . "/wav/{$v}.wav") / 1024 / 1024, 1) . ' MB');
+        download_ivod_to_wav($v, 'Clip', $ivod_dir . "/wav/{$k}.wav", $proxy_urls);
+        @unlink($ivod_dir . "/wav/{$k}.wav.failed");
+        error_log("Clip {$v} done: " . round(filesize($ivod_dir . "/wav/{$k}.wav") / 1024 / 1024, 1) . ' MB');
         $c_clip++;
     } catch (Exception $e) {
-        mark_failed($ivod_dir . "/wav/{$v}.wav", $e->getMessage());
+        mark_failed($ivod_dir . "/wav/{$k}.wav", $e->getMessage());
         error_log("Clip {$v} error: " . $e->getMessage());
     }
 }
@@ -354,28 +355,29 @@ if ($c_full < $max_full) {
             break;
         }
 
-        $html = $ivod_dir . "/html/{$v}.html";
+        $k = "full-{$v}";
+        $html = $ivod_dir . "/html/{$k}.html";
         if (!file_exists($html)) continue;
 
         $content = file_get_contents($html);
         if (strpos($content, '"rettim":null') !== false) continue; // 直播中
 
-        if (file_exists($ivod_dir . "/ivod-transcript/{$v}.json")) continue;
-        if (file_exists($ivod_dir . "/wav/{$v}.wav")) continue;
-        if (downloading($v)) continue;
-        if (recently_failed($ivod_dir . "/wav/{$v}.wav")) continue;
+        if (file_exists($ivod_dir . "/ivod-transcript/{$k}.json")) continue;
+        if (file_exists($ivod_dir . "/wav/{$k}.wav")) continue;
+        if (downloading($k)) continue;
+        if (recently_failed($ivod_dir . "/wav/{$k}.wav")) continue;
 
         $ivod = IVodParser::parseHTML($v, $content, 'Full');
         if (strtotime($ivod->start_time) < $endtime) break;
 
         error_log("Full {$v}: {$ivod->會議名稱} {$ivod->影片長度}");
         try {
-            download_ivod_to_wav($v, 'Full', $ivod_dir . "/wav/{$v}.wav", $proxy_urls);
-            @unlink($ivod_dir . "/wav/{$v}.wav.failed");
-            error_log("Full {$v} done: " . round(filesize($ivod_dir . "/wav/{$v}.wav") / 1024 / 1024, 1) . ' MB');
+            download_ivod_to_wav($v, 'Full', $ivod_dir . "/wav/{$k}.wav", $proxy_urls);
+            @unlink($ivod_dir . "/wav/{$k}.wav.failed");
+            error_log("Full {$v} done: " . round(filesize($ivod_dir . "/wav/{$k}.wav") / 1024 / 1024, 1) . ' MB');
             $c_full++;
         } catch (Exception $e) {
-            mark_failed($ivod_dir . "/wav/{$v}.wav", $e->getMessage());
+            mark_failed($ivod_dir . "/wav/{$k}.wav", $e->getMessage());
             error_log("Full {$v} error: " . $e->getMessage());
         }
     }

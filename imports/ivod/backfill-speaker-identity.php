@@ -6,7 +6,7 @@
 // 使用：
 //   php backfill-speaker-identity.php          # 全量（從新到舊）
 //   limit=500 php backfill-speaker-identity.php
-//   only_ids=17688,17695 php backfill-speaker-identity.php   # 只處理指定 ID（例如新增聲紋後想重查的幾支）
+//   only_ids=full-17688,full-17695 php backfill-speaker-identity.php   # 只處理指定 IVOD 代碼（例如新增聲紋後想重查的幾支）
 
 include(__DIR__ . '/../../init.inc.php');
 include(__DIR__ . '/IVodParser.php');
@@ -17,7 +17,7 @@ putenv('https_proxy');
 
 $ivod_dir  = __DIR__;
 $limit     = intval(getenv('limit') ?: 0);
-$only_ids  = getenv('only_ids') ? array_flip(explode(',', getenv('only_ids'))) : null;
+$only_ids  = getenv('only_ids') ? array_flip(array_filter(array_map(fn($k) => IVodParser::normalizeKey(trim($k)), explode(',', getenv('only_ids'))))) : null;   // IVOD 代碼
 $done = $skipped = $updated = 0;
 
 function identify_speaker_es($embedding_b64, $term = 11) {
@@ -32,7 +32,7 @@ foreach ($files as $path) {
     if ($limit && $done >= $limit) break;
 
     $id = basename($path, '.json');
-    if (!ctype_digit($id)) continue;  // 排除 research-*.json 等非 ID 檔名（Clip/Full ID 位數不同，不限長度）
+    if (!IVodParser::parseKey($id) or ctype_digit($id)) continue;  // 只處理 IVOD 代碼檔名（full-…／clip-…），排除 research-*.json 等
     if ($only_ids !== null && !isset($only_ids[$id])) continue;
 
     $data = json_decode(file_get_contents($path), true);

@@ -2,6 +2,41 @@
 
 class IVodParser
 {
+    // IVOD 代碼：Clip 和 Full 是立法院兩套獨立的序號（Full 4609～、Clip 1～），同一個數字可能兩邊都有，
+    // 所以本地檔名、ES ivod 的 _id、API 路徑一律用 full-{編號}／clip-{編號}（2026-12-25 起）。
+    // 舊的純數字代碼：< 50000 當 Full、其他當 Clip（改代碼當時 Full 最大 17941、Clip 最小 86191，不會判錯；
+    // 早年 Clip（< 86191）只能用 clip-{編號}）
+    const LEGACY_SPLIT = 50000;
+
+    public static function key($type, $id)
+    {
+        $type = strtolower($type);
+        if (!in_array($type, ['full', 'clip'])) {
+            throw new Exception("unknown ivod type {$type}");
+        }
+        return $type . '-' . intval($id);
+    }
+
+    // full-17941／clip-172731／舊的純數字 → ['Full'|'Clip', 數字]；格式不對回 null
+    public static function parseKey($key)
+    {
+        $key = strval($key);
+        if (preg_match('#^(full|clip)-(\d+)$#i', $key, $m)) {
+            return [ucfirst(strtolower($m[1])), intval($m[2])];
+        }
+        if (ctype_digit($key)) {
+            return [intval($key) < self::LEGACY_SPLIT ? 'Full' : 'Clip', intval($key)];
+        }
+        return null;
+    }
+
+    // 任何寫法 → 標準代碼
+    public static function normalizeKey($key)
+    {
+        $p = self::parseKey($key);
+        return $p ? self::key($p[0], $p[1]) : null;
+    }
+
     public static function parseHTML($v, $content, $type = 'Clip')
     {
         if (!preg_match('#readyPlayer\("([^"]*)"#', $content, $matches)) {
@@ -9,6 +44,7 @@ class IVodParser
         }
         $ivod = new StdClass;
         $ivod->id = intval($v);
+        $ivod->key = self::key($type, $v);
         $ivod->url = $url = sprintf("https://ivod.ly.gov.tw/Play/%s/1M/%d", $type, $v);
         $ivod->video_url = $matches[1];
         if (!preg_match('#<strong>會議時間：</strong>([0-9-: ]+)#', $content, $matches)) {

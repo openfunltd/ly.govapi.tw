@@ -5,6 +5,7 @@
 // 設計：與 download 腳本並行執行
 
 include(__DIR__ . '/../../init.inc.php');
+include(__DIR__ . '/IVodParser.php');
 
 $ivod_dir  = __DIR__;
 $asr_base  = 'https://asr-tool.api.openfun.dev';
@@ -89,12 +90,13 @@ foreach ($pending as $v => $job_id) {
 
 $wavs = [];
 foreach (glob($ivod_dir . '/wav/*.wav') ?: [] as $wav_file) {
-    $v = intval(basename($wav_file, '.wav'));
+    $v = basename($wav_file, '.wav');   // IVOD 代碼
+    if (!IVodParser::parseKey($v) or ctype_digit($v)) continue;
     if (file_exists($ivod_dir . "/ivod-pyannote/{$v}.json")) { @unlink($wav_file); continue; }
     if (file_exists($job_cache_dir . "/pyannote-{$v}.json")) continue;
     $wavs[] = $v;
 }
-rsort($wavs);
+usort($wavs, fn($a, $b) => IVodParser::parseKey($b)[1] <=> IVodParser::parseKey($a)[1]);
 $to_submit = array_slice($wavs, 0, 3);
 
 $new_jobs = [];

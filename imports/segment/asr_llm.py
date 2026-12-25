@@ -175,7 +175,7 @@ def speaker_signup(m):
         import ivod_to_paras as T
         for day in T.meet_ivods(m.get("會議代碼")).values():
             for d in day:
-                fn = os.path.join(HERE, "..", "ivod", "html", f"{d['IVOD_ID']}.html")
+                fn = os.path.join(HERE, "..", "ivod", "html", f"full-{d['IVOD_ID']}.html")   # meet_ivods 只有 Full；檔名是 IVOD 代碼
                 q = re.search(r'"lym_id":"(\d+)"', open(fn, encoding="utf-8", errors="replace").read()) if os.path.exists(fn) else None
                 if q and q.group(1) not in ids:
                     ids.append(q.group(1))

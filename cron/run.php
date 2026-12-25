@@ -10,6 +10,13 @@ if (!is_file($cmd)) {
     throw new Exception("File not found: $cmd");
 }
 $cmd_id = implode('_', array_slice(explode('/', $cmd), -2));
+// 暫停檔 /tmp/lycron-ivod.pause：IVOD 本地檔／ES ivod 大改（例：2026-12-25 改 IVOD 代碼）時放這個檔，
+// 讀寫 IVOD 資料的排程整輪跳過，改完刪掉就恢復。檔案內容可以寫原因
+if (file_exists('/tmp/lycron-ivod.pause') && in_array(basename($cmd, '.php'), [
+    'ivod-html', 'import-ivod', 'ivod-wav', 'ivod-wav-full', 'ivod-backfill', 'ivod-frames', 'asr-llm', 'ai-speech', 'speaker-embed', 'meet',
+])) {
+    exit;
+}
 // 前一輪還在跑多久才算卡住、要砍掉重跑：依排程間隔（3hr 的一輪平常 15～80 分鐘，IO 慢時可能超過 3 小時，不能用 1 小時）
 $kill_after = [
     '1min' => 3600, '5min' => 3600, '1hr' => 3 * 3600, '3hr' => 6 * 3600,

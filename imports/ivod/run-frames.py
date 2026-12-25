@@ -51,7 +51,7 @@ def publish(vid):
 
 def meeting_name(vid):
     try:
-        return json.load(open(os.path.join(HERE, 'ivod-data', f'{vid}.json'), encoding='utf-8')).get('會議名稱') or ''
+        return json.load(open(os.path.join(HERE, 'ivod-data', f'full-{vid}.json'), encoding='utf-8')).get('會議名稱') or ''
     except (OSError, ValueError):
         return ''
 
@@ -218,15 +218,15 @@ def wants_wav(vid):
     """還沒有 AI 逐字稿、也還沒抽 wav 的影片：分析完先不刪 mp4，等 backfill-video.py 抽出 wav（歷史 IVOD 補 AI 逐字稿用，
     wav 暫存滿 20GB 時會先留著）。下一輪看到已分析、wav 已抽好就照常刪"""
     here = os.path.dirname(os.path.abspath(__file__))
-    t = os.path.join(here, 'ivod-transcript', f'{vid}.json')
+    t = os.path.join(here, 'ivod-transcript', f'full-{vid}.json')
     if os.path.exists(t):
         try:
             if json.load(open(t, encoding='utf-8')).get('whisperx'):
                 return False
         except ValueError:
             pass
-    return not (os.path.exists(os.path.join(here, 'wav', f'{vid}.wav'))
-                or os.path.exists(os.path.join(here, 'ivod-asr-jobs', f'{vid}.json')))
+    return not (os.path.exists(os.path.join(here, 'wav', f'full-{vid}.wav'))
+                or os.path.exists(os.path.join(here, 'ivod-asr-jobs', f'full-{vid}.json')))
 
 
 if __name__ == '__main__':

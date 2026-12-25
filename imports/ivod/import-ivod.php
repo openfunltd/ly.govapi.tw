@@ -8,10 +8,15 @@ $crawled = 0;
 if (!getenv('date')) {
     putenv('date=' . (time() - 86400 * 7));
 }
-// only_ids=17566,17587 php import-ivod.php：只重新匯入指定 id（不受 date 限制），
+// only_ids=full-17566,clip-172000 php import-ivod.php：只重新匯入指定的 IVOD 代碼（不受 date 限制；舊的純數字依 IVodParser::parseKey 判斷），
 // 用於 reprocess-batch.php 重跑舊影片後，把新的 ivod-transcript/ivod-pyannote 推進 ivod-data 與 ES。
-$only_ids = getenv('only_ids') ? array_map('intval', explode(',', getenv('only_ids'))) : null;
-$max_full_id = intval(file_get_contents(__DIR__ . '/current-full-id'));
+$only_ids = null;
+if (getenv('only_ids')) {
+    $only_ids = ['Full' => [], 'Clip' => []];
+    foreach (explode(',', getenv('only_ids')) as $k) {
+        if ($p = IVodParser::parseKey(trim($k))) $only_ids[$p[0]][] = $p[1];
+    }
+}
 foreach ([
     'Full' => 'current-full-id',
     'Clip' => 'current-id',
@@ -21,8 +26,7 @@ foreach ([
     $error_name = [];
     $type_ids = null;
     if ($only_ids !== null) {
-        // Full 的 id 範圍 <= current-full-id，Clip 的 > current-full-id
-        $type_ids = array_values(array_filter($only_ids, fn($id) => $type === 'Full' ? $id <= $max_full_id : $id > $max_full_id));
+        $type_ids = $only_ids[$type];
         if (!$type_ids) continue;
         $v = max($type_ids);
     }
@@ -30,7 +34,8 @@ foreach ([
         if ($type_ids !== null && !in_array($v, $type_ids)) continue;
         //error_log($v);
         $url = sprintf("https://ivod.ly.gov.tw/Play/%s/1M/%d", $type, $v);
-        $html_target = __DIR__ . "/html/{$v}.html";
+        $k = IVodParser::key($type, $v);   // 本地檔名、ES _id 用的 IVOD 代碼
+        $html_target = __DIR__ . "/html/{$k}.html";
         if (!file_exists($html_target)) {
             continue;
             //break;
@@ -53,8 +58,8 @@ foreach ([
         }
         $ivod->features = [];
         $result = [];
-        if (file_exists(__DIR__ . "/ivod-transcript/{$v}.json")) {
-            $content = file_get_contents(__DIR__ . "/ivod-transcript/{$v}.json");
+        if (file_exists(__DIR__ . "/ivod-transcript/{$k}.json")) {
+            $content = file_get_contents(__DIR__ . "/ivod-transcript/{$k}.json");
             if (strpos($content, 'status: error') === false) {
                 $obj = json_decode($content);
                 // 院會議事人員（宣讀人員）唸黨團提案/議案內容的區段：不辨識是哪一位
@@ -73,7 +78,7 @@ foreach ([
                     // （IVodParser::alignPyannoteIdentities）才能正確對應到人。
                     $identities = [];
                     $pyann = null;
-                    $pyann_file = __DIR__ . "/ivod-pyannote/{$v}.json";
+                    $pyann_file = __DIR__ . "/ivod-pyannote/{$k}.json";
                     if (file_exists($pyann_file)) {
                         $pyann = json_decode(file_get_contents($pyann_file));
                         $identities = IVodParser::alignPyannoteIdentities(
@@ -140,7 +145,7 @@ foreach ([
                         ];
                     }
                 }
-                $gazette_align_file = __DIR__ . "/ivod-gazette-align/{$v}.json";
+                $gazette_align_file = __DIR__ . "/ivod-gazette-align/{$k}.json";
                 if (file_exists($gazette_align_file)) {
                     $result['gazette'] = json_decode(file_get_contents($gazette_align_file));
                 }
@@ -148,23 +153,23 @@ foreach ([
                 $ivod->features[] = 'ai-transcript';
             }
         }
-        $gazette_file = __DIR__ . "/ivod-gazette/{$v}.json";
+        $gazette_file = __DIR__ . "/ivod-gazette/{$k}.json";
         if (file_exists($gazette_file)) {
             $ivod->gazette = json_decode(file_get_contents($gazette_file));
             $ivod->features[] = 'gazette';
         }
 
-        $ivod_target_file = __DIR__ . "/ivod-data/{$v}.json";
+        $ivod_target_file = __DIR__ . "/ivod-data/{$k}.json";
         if (!file_exists($ivod_target_file)) {
             file_put_contents($ivod_target_file, json_encode($ivod, JSON_UNESCAPED_UNICODE));
-            Elastic::dbBulkInsert('ivod', $ivod->id, $ivod);
+            Elastic::dbBulkInsert('ivod', $ivod->key, $ivod);
 
             Importer::addImportLog([
                 'event' => 'ivod-add',
                 'group' => 'ivod',
-                'message' => sprintf("增加 ivod: %s", $ivod->id),
+                'message' => sprintf("增加 ivod: %s", $ivod->key),
                 'data' => json_encode([
-                    'ivod_id' => $ivod->id,
+                    'ivod_id' => $ivod->key,
                     '委員名稱' => $ivod->{'委員名稱'},
                     'meet_id' => $ivod->meet->id,
                     '會議名稱' => $ivod->{'會議名稱'},
@@ -195,9 +200,9 @@ foreach ([
             Importer::addImportLog([
                 'event' => 'ivod-change',
                 'group' => 'ivod',
-                'message' => sprintf("變更 ivod: %s (%s)", $ivod->id, implode(',', $changes)),
+                'message' => sprintf("變更 ivod: %s (%s)", $ivod->key, implode(',', $changes)),
                 'data' => json_encode([
-                    'ivod_id' => $ivod->id,
+                    'ivod_id' => $ivod->key,
                     '委員名稱' => $ivod->{'委員名稱'},
                     'meet_id' => $ivod->meet->id,
                     '會議名稱' => $ivod->{'會議名稱'},
@@ -209,7 +214,7 @@ foreach ([
         }
 
         file_put_contents($ivod_target_file, json_encode($ivod, JSON_UNESCAPED_UNICODE));
-        Elastic::dbBulkInsert('ivod', $ivod->id, $ivod);
+        Elastic::dbBulkInsert('ivod', $ivod->key, $ivod);
     }
 }
 Elastic::dbBulkCommit();

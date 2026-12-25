@@ -26,7 +26,7 @@ for ($v = max(4609, $current_id) - 20; ; $v ++) {
     if ($v > $current_id + 5) {
         break;
     }
-    $html_target = __DIR__ . "/html/{$v}.html";
+    $html_target = __DIR__ . "/html/full-{$v}.html";   // 檔名用 IVOD 代碼（見 IVodParser::key）
     if (file_exists($html_target)) {
         $content = file_get_contents($html_target);
         if (strpos($content, '"rettim":null') === false) {
@@ -70,7 +70,7 @@ $current_id = intval(file_get_contents(__DIR__ . '/current-id'));
 $error = 0;
 for ($v = max($current_id, 146300); ; $v ++) {
     $url = sprintf("https://ivod.ly.gov.tw/Play/Clip/1M/%d", $v);
-    $html_target = __DIR__ . "/html/{$v}.html";
+    $html_target = __DIR__ . "/html/clip-{$v}.html";
     if (file_exists($html_target)) {
         continue;
     }

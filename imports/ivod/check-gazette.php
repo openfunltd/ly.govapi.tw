@@ -46,11 +46,11 @@ $c = 0;
 for (; $v > 0; $v --) {
     //error_log($v);
     $url = sprintf("https://ivod.ly.gov.tw/Play/Clip/1M/%d", $v);
-    $html_target = __DIR__ . "/html/{$v}.html";
+    $html_target = __DIR__ . "/html/clip-{$v}.html";   // 只處理 Clip；檔名用 IVOD 代碼
     if (!file_exists($html_target)) {
         continue;
     }
-    $gazette_target = __DIR__ . '/ivod-gazette/' . $v . '.json';
+    $gazette_target = __DIR__ . '/ivod-gazette/clip-' . $v . '.json';
     if (file_exists($gazette_target)) {
         continue;
     }

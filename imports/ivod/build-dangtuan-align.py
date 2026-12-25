@@ -18,6 +18,8 @@ build-dangtuan-align.py
 """
 
 import json, re, sys, glob, os, importlib.util
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import ivod_key  # noqa: E402
 from datetime import datetime, timedelta
 
 IVOD_DIR    = os.path.dirname(os.path.abspath(__file__))
@@ -101,7 +103,7 @@ def _best_meeting(ivod_start: str, meetings: list[dict], max_diff_hours: float =
 
 # ─── 單筆處理 ─────────────────────────────────────────────────────────────────
 
-def process(vid: int, date_index: dict[str, list[str]]) -> tuple[bool, str]:
+def process(vid: str, date_index: dict[str, list[str]]) -> tuple[bool, str]:
     data_path = os.path.join(IVOD_DIR, f'ivod-data/{vid}.json')
     if not os.path.exists(data_path):
         return False, 'no ivod-data'
@@ -213,22 +215,22 @@ if __name__ == '__main__':
     print(f'  {len(date_index)} dates, {sum(len(v) for v in date_index.values())} agenda files')
 
     if len(sys.argv) > 1:
-        vid = int(sys.argv[1])
+        vid = ivod_key.normalize(sys.argv[1])   # IVOD 代碼（full-…）
         ok, msg = process(vid, date_index)
         print(f'{"OK" if ok else "SKIP"} {vid}: {msg}')
         sys.exit(0)
 
     # 批次：掃描所有 type=Full, meet.type=黨團協商 的 ivod-data
     full_ids = []
-    for f in glob.glob(os.path.join(IVOD_DIR, 'ivod-data/*.json')):
+    for f in glob.glob(os.path.join(IVOD_DIR, 'ivod-data/full-*.json')):
         try:
             d = json.load(open(f))
             meet = d.get('meet') or {}
             if d.get('type') == 'Full' and meet.get('type') == '黨團協商':
-                full_ids.append(int(os.path.basename(f).replace('.json', '')))
+                full_ids.append(os.path.basename(f)[:-5])
         except Exception:
             pass
-    full_ids.sort()
+    full_ids.sort(key=ivod_key.num)
     print(f'Found {len(full_ids)} 黨團協商 Full IVODs')
 
     done = skipped = errors = 0

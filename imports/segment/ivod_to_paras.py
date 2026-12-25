@@ -79,8 +79,8 @@ def ivod_index():
         idx = {}
     changed = False
     for e in os.scandir(IVOD_TRANSCRIPT):
-        iid = e.name[:-5]
-        if not e.name.endswith(".json"):
+        iid = e.name[:-5]      # IVOD 代碼（full-…／clip-…），2026-12-25 以前的純數字檔名不再出現
+        if not e.name.endswith(".json") or iid.isdigit():
             continue
         fn = os.path.join(IVOD_DATA, e.name)
         try:
@@ -93,6 +93,9 @@ def ivod_index():
         if not d:
             continue
         idx[iid] = [mt, d["會議代碼"], d["影片種類"], d["日期"], bool((d["transcript"] or {}).get("whisperx"))]
+        changed = True
+    for iid in [k for k in idx if k.isdigit()]:    # 改用 IVOD 代碼前的舊鍵
+        del idx[iid]
         changed = True
     if changed:
         os.makedirs(os.path.dirname(IVOD_INDEX), exist_ok=True)

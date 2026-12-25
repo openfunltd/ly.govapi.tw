@@ -5,7 +5,7 @@
 // 需求：imports/ivod/wav/{id}.wav 必須存在。
 //
 // 使用：
-//   only_ids=17742,17566 php reprocess-batch.php
+//   only_ids=full-17742,full-17566 php reprocess-batch.php
 //   preloaded=17742:/path/to/result.json only_ids=... php reprocess-batch.php   # 17742 已經有現成結果，直接套用不重送
 
 include(__DIR__ . '/../../init.inc.php');
@@ -28,7 +28,7 @@ $preloaded = [];
 if (getenv('preloaded')) {
     foreach (explode(',', getenv('preloaded')) as $pair) {
         [$id, $path] = explode(':', $pair, 2);
-        $preloaded[$id] = $path;
+        $preloaded[IVodParser::normalizeKey($id)] = $path;
     }
 }
 
@@ -143,7 +143,8 @@ function save_transcript($v, $job_result) {
 // ──────────────────────────────────────────────
 
 foreach ($only_ids as $v) {
-    $v = trim($v);
+    $v = IVodParser::normalizeKey(trim($v));   // IVOD 代碼 full-…／clip-…
+    if (!$v) continue;
     error_log("=== 開始處理 {$v} ===");
 
     if (isset($preloaded[$v])) {

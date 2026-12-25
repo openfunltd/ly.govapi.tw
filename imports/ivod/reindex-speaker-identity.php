@@ -19,7 +19,7 @@
 //   php reindex-speaker-identity.php
 //   limit=500 php reindex-speaker-identity.php
 //   dry_run=1 limit=20 php reindex-speaker-identity.php   # 只印出變更，不寫檔不寫 ES
-//   only_ids=17742,17566 php reindex-speaker-identity.php # 只處理指定 ID
+//   only_ids=full-17742,full-17566 php reindex-speaker-identity.php # 只處理指定 IVOD 代碼
 
 include(__DIR__ . '/../../init.inc.php');
 include(__DIR__ . '/IVodParser.php');
@@ -33,7 +33,7 @@ putenv('https_proxy');
 $ivod_dir = __DIR__;
 $limit    = intval(getenv('limit') ?: 0);
 $dry_run  = (bool)getenv('dry_run');
-$only_ids = getenv('only_ids') ? array_flip(explode(',', getenv('only_ids'))) : null;
+$only_ids = getenv('only_ids') ? array_flip(array_filter(array_map(fn($k) => IVodParser::normalizeKey(trim($k)), explode(',', getenv('only_ids'))))) : null;   // IVOD 代碼
 $done = $updated = $skipped = $errors = 0;
 
 $files = glob($ivod_dir . '/ivod-pyannote/*.json');
@@ -43,9 +43,9 @@ foreach ($files as $pyann_path) {
     if ($limit && $done >= $limit) break;
 
     $id = basename($pyann_path, '.json');
-    if (!ctype_digit($id)) continue;  // 排除 research-*.json 等非 ID 檔名
+    if (!IVodParser::parseKey($id) or ctype_digit($id)) continue;  // 只處理 IVOD 代碼檔名（full-…／clip-…），排除 research-*.json 等
     if ($only_ids !== null && !isset($only_ids[$id])) continue;
-    $v = intval($id);
+    $v = $id;
 
     $data_path = $ivod_dir . "/ivod-data/{$v}.json";
     if (!file_exists($data_path)) { $skipped++; continue; }
@@ -150,7 +150,8 @@ foreach ($files as $pyann_path) {
     file_put_contents($data_path, json_encode($ivod, JSON_UNESCAPED_UNICODE));
 
     // 重新 index 進 ES
-    Elastic::dbBulkInsert('ivod', $ivod->id, $ivod);
+    $ivod->key = $v;
+    Elastic::dbBulkInsert('ivod', $v, $ivod);
     $updated++;
     $done++;
 
