@@ -82,3 +82,6 @@ imports/ivod/live-asr
 imports/ivod/live-asr.disabled
 imports/gazette/agenda-pic-ocr
 imports/ivod/ivod-asr-log.jsonl
+imports/ivod/backfill-clip-html.state
+imports/ivod/html-missing.txt
+imports/bill/__pycache__
