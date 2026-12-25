@@ -12,7 +12,7 @@
      同一份文件裡只往後找（下一則不能比上一則早），視窗 40 分鐘（16 字以下的短句 3 分鐘），候選位置相似度差不多時取最早的；視窗內找不到（休息、跨天）時，
      16 字以上的句子可以往後整條找（相似度要 0.7 以上，制式短句不拿來重新定錨）。
   4. 公報時鐘戳記（「蔡委員其昌：（11時22分）」、休息／繼續開會）是可靠的時間：每則發言只能對到
-     「前一個戳記 − 10 分鐘」到「下一個戳記 ＋ 10 分鐘」之間。沒有這個限制時，院會逐條表決一再重複的主席制式句
+     「前一個戳記 − 4 分鐘」到「下一個戳記 ＋ 2 分鐘」之間。沒有這個限制時，院會逐條表決一再重複的主席制式句
      （「現在依登記順序發言」「宣告表決結果」）一對錯就整串往後跑，院會-11-1-15 一份 5/24 白天的文件被對到 5/24 晚上和 5/28。
      戳記只有時分、日期用文件的日期；文件裡的戳記時間倒退（跨天的文件）就不加限制。
   5. 只對「發言」「主席程序」：附件、表決名單、標題不是念出來的；報告事項「一併宣讀」的那串
@@ -41,7 +41,7 @@ import lyapi_es  # noqa: E402
 IVOD_DIR = os.path.join(HERE, '..', 'ivod')
 STATE_DIR = os.path.join(HERE, 'speech-state')
 OUT_DIR = os.getenv('out_dir') or os.path.join(HERE, 'speech-time-align')   # out_dir=… 試算時寫到別處比較
-VERSION = 3   # 全面重匯步驟 1 跑完再改 4
+VERSION = 5
 
 QLEN = 40            # 每則發言拿開頭幾個字去找
 WIN_SEC = 2400       # 定錨後往後找的視窗
@@ -57,7 +57,11 @@ GAP_NARROW = 180     # 第二輪：前後對齊點相隔 3 分鐘以內的夾縫
 TH_GAP = 0.35
 TH_GAP_SHORT = 0.55
 SPOKEN = ('發言', '主席程序')
-CLOCK_MARGIN = 600   # 公報時鐘戳記前後容許的秒數（戳記只到分；影片時間與實際時間也有誤差）
+# 公報時鐘戳記前後容許的秒數：發言不早於前一個戳記 − 4 分鐘、不晚於下一個戳記 ＋ 2 分鐘。
+# 2026-12-25 實測 21,785 則有戳記又對到 AI 的發言，AI 時間 − 戳記：中位數 +19 秒，1%～99% 為 −202～+97 秒。
+# 原本前後各 10 分鐘太寬：主席「首先請蔡其昌委員」對到戳記 11:22 之後的 11:32（院會-11-1-15）
+CLOCK_BEFORE = 240
+CLOCK_AFTER = 120
 
 S2T = opencc.OpenCC('s2t')
 STRIP = re.compile(r'[^一-鿿A-Za-z0-9]')
@@ -168,7 +172,7 @@ def rule_times(docs):
 
 
 def clock_bounds(docs, tl, shift=0):
-    """每則發言可以對到的位置範圍 {seq: (lo, hi)}：前一個戳記 − 10 分鐘 到 下一個戳記 ＋ 10 分鐘。
+    """每則發言可以對到的位置範圍 {seq: (lo, hi)}：前一個戳記 − 4 分鐘 到 下一個戳記 ＋ 2 分鐘。
     沒有戳記、或戳記時間倒退超過 30 分鐘（跨天的文件，戳記的日期不可靠）回傳 None（不限制）"""
     rts = [(s, t + shift) for s, t in rule_times(docs)]
     if not rts:
@@ -186,8 +190,8 @@ def clock_bounds(docs, tl, shift=0):
         # rts[k-1] 是 seq 之前（含自己）最後一個戳記，rts[k] 是之後第一個；自己有戳記時兩邊都用自己
         prev = rts[k - 1][1] if k > 0 else None
         nxt = rts[k - 1][1] if k > 0 and rts[k - 1][0] == seq else (rts[k][1] if k < len(rts) else None)
-        lo = bisect.bisect_left(tl.times, prev - CLOCK_MARGIN) if prev is not None else 0
-        hi = bisect.bisect_right(tl.times, nxt + CLOCK_MARGIN) if nxt is not None else n
+        lo = bisect.bisect_left(tl.times, prev - CLOCK_BEFORE) if prev is not None else 0
+        hi = bisect.bisect_right(tl.times, nxt + CLOCK_AFTER) if nxt is not None else n
         out[seq] = (lo, hi)
     return out
 
@@ -211,7 +215,7 @@ def align_doc(docs, tl):
         ranges[-1][1] = tl.times[k]
 
     def covered(shift):
-        return all(any(a - CLOCK_MARGIN <= t + shift <= b + CLOCK_MARGIN for a, b, _ in ranges) for _, t in rts)
+        return all(any(a - 600 <= t + shift <= b + 600 for a, b, _ in ranges) for _, t in rts)
 
     if covered(0):
         return _align(docs, tl, clock_bounds(docs, tl))

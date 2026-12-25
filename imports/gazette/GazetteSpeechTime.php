@@ -29,9 +29,12 @@ class GazetteSpeechTime
     }
 
     /** 對齊結果的指紋：import-speech 的狀態檔記下來，結果有變才重匯 */
+    // 套用規則改版就改 RULE，所有有對齊結果的文件會重匯（2：公報時鐘戳記也當內插錨點，2026-12-25）
+    const RULE = 2;
+
     public static function fingerprint($align)
     {
-        return $align ? md5(json_encode($align['items'])) : '';
+        return $align ? md5(self::RULE . json_encode($align['items'])) : '';
     }
 
     public static function iso($ts)
@@ -75,6 +78,14 @@ class GazetteSpeechTime
         }
         unset($d);
         if (!$anchors) return $stat;
+        // 沒對到 AI 的公報時鐘戳記也當內插的錨點：只用 AI 點內插時，主席「現在依登記順序發言，首先請蔡其昌委員」
+        // 會內插到下一則蔡其昌戳記（11:22）之後（院會-11-1-15 1134701_00002 第 92 則變 11:33）
+        foreach ($docs as $i => $d) {
+            if (!isset($anchors[$i]) and ($d['time_source'] ?? null) === 'gazette-clock' and !empty($d['time_start'])) {
+                $anchors[$i] = strtotime($d['time_start']);
+            }
+        }
+        ksort($anchors);
 
         // 累計字數（只算口說的），內插用
         $cum = []; $c = 0;
