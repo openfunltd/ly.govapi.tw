@@ -754,6 +754,10 @@ class BillParser
                     $col_pos['現行法'] = array_search('現行條文', $values);
                     $diff->{'立法種類'} = '修正條文';
                     $cols = ['修正', '現行法', '說明'];
+                } elseif (in_array('現行法條文', $values)) {   // 1060503070300200（PDF 轉的審查報告）
+                    $col_pos['現行法'] = array_search('現行法條文', $values);
+                    $diff->{'立法種類'} = '修正條文';
+                    $cols = ['修正', '現行法', '說明'];
                 } else {
                     $diff->{'立法種類'} = '增訂條文';
                     $cols = ['增訂', '說明'];

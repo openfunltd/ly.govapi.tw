@@ -14,6 +14,24 @@ foreach ($list as $idx => $v) {
     list($filename, $time, $obj) = $v;
     $billNo = $obj->id;
     $input_file = __DIR__ . "/bill-docgz/{$billNo}.doc.gz";
+    $pdf_files = glob(__DIR__ . "/bill-docgz/{$billNo}-*.pdf");
+    natsort($pdf_files);
+    if ((!file_exists($input_file) or filesize($input_file) < 1000) and $pdf_files) {
+        // 只有 PDF 的議案（crawl-doc.php 抓的）：轉成 tika 格式的 HTML，import-bill 照 tikahtml 讀
+        $out = __DIR__ . "/bill-doc-parsed/tikahtml/{$billNo}.doc.gz";
+        if (file_exists($out) and filesize($out) > 1000) {
+            continue;
+        }
+        error_log("pdf-to-html {$billNo}");
+        $cmd = sprintf("python3 %s %s", escapeshellarg(__DIR__ . '/pdf-to-html.py'), implode(' ', array_map('escapeshellarg', $pdf_files)));
+        $html = shell_exec($cmd);
+        if (!$html or strlen($html) < 1000) {
+            error_log("pdf-to-html {$billNo} failed");
+            continue;
+        }
+        file_put_contents($out, gzencode($html));
+        continue;
+    }
     if (file_exists($input_file) and filesize($input_file) == 5 and file_get_contents($input_file) == 'array') {
         $input_files = glob(__DIR__ . "/bill-docgz/{$billNo}-*.doc.gz");
         if (!count($input_files)) {
