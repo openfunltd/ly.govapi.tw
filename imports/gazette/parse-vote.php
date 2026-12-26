@@ -64,6 +64,7 @@ error_log(sprintf("Found %d tikahtml files", count($files)));
 $count_new = 0;
 $count_votes = 0;
 $count_skipped = 0;
+$named_term = [];   // 公報編號 → [屆, 會期]：同一期前面文件的會議名稱寫的屆別，給沒寫會議名稱的續冊沿用
 
 foreach ($files as $filepath) {
     $basename = basename($filepath);
@@ -121,8 +122,15 @@ foreach ($files as $filepath) {
         $doc['lcidc_doc_id'] = $lcidc_doc_id;
         $doc['agenda_id'] = $agenda_id;
         $doc['meet_id'] = $meet_id;
-        $doc['term'] = $term;
-        $doc['session_period'] = $session_period;
+        // 會議名稱有寫屆別就以它為準：公報目錄的屆是立法院開放資料給的，換屆前後會標錯
+        // （101 卷 1 期 1010101 出刊在 2012-01，內容是第 7 屆第 8 會期臨時會，目錄卻標屆 8，表決因此混進 /votes?屆=8）
+        // 續冊（例：1010101_00003、00004）內文沒有會議名稱，沿用同一期前面文件的
+        $gazette_no = explode('_', $lcidc_doc_id)[0];
+        if (preg_match('#第(\d+)屆(?:第(\d+)會期)?#u', $vote->{'會議名稱'} ?? '', $tm)) {
+            $named_term[$gazette_no] = [intval($tm[1]), isset($tm[2]) && $tm[2] !== '' ? intval($tm[2]) : null];
+        }
+        [$doc['term'], $doc['session_period']] = $named_term[$gazette_no] ?? [$term, $session_period];
+        $doc['session_period'] = $doc['session_period'] ?? $session_period;
         $doc['投票委員'] = array_merge(
             $doc['贊成'] ?? [],
             $doc['反對'] ?? [],
