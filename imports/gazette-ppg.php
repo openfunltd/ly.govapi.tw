@@ -200,7 +200,8 @@ foreach ($books as $gazette_id => list($com_year, $com_volume, $com_book)) {
 
     // 開放資料沒有的冊：補 gazette
     if (!file_exists($gazette_file)) {
-        $gazette = ['comYear' => $com_year, 'comVolume' => $com_volume, 'comBookId' => $com_book, 'published_at' => null];
+        $gazette = ['comYear' => $com_year, 'comVolume' => $com_volume, 'comBookId' => $com_book, 'published_at' => null,
+            'pdf_url' => sprintf('https://ppg.ly.gov.tw/ppg/PublicationOfficialGazettes/download/communique1/final/pdf/%d/%02d/LCIDC01_%03d%02d%02d.pdf', $com_year, $com_volume, $com_year, $com_volume, $com_book)];
         if (preg_match('#出版日期.*?(\d{3})年(\d{1,2})月(\d{1,2})日#su', $content, $m)) {
             $gazette['published_at'] = sprintf('%04d-%02d-%02d', 1911 + $m[1], $m[2], $m[3]);
         }

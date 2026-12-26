@@ -170,6 +170,8 @@ foreach ($list_files as $file) {
                 //readline('continue?');
                 //throw new Exception('no published_at: ' . $detail_page_url);
             }
+            // 整冊 PDF（ppg 目錄 API 給的網址，101 卷起都是這個規則）
+            $gazette['pdf_url'] = sprintf('https://ppg.ly.gov.tw/ppg/PublicationOfficialGazettes/download/communique1/final/pdf/%d/%02d/LCIDC01_%03d%02d%02d.pdf', $agenda['comYear'], $agenda['comVolume'], $agenda['comYear'], $agenda['comVolume'], $agenda['comBookId']);
             $data_file = __DIR__ . "/gazette/gazette-data/{$gazette_id}.json";
             if (!file_exists($data_file)) {
                 file_put_contents($data_file, json_encode($gazette, JSON_UNESCAPED_UNICODE));
