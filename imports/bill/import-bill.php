@@ -158,7 +158,10 @@ foreach ($list as $idx => $v) {
             } elseif ($matches[2] == '政府') {
                 $type = '政';
             } else {
-                throw new Exception('字號格式不正確: ' . $values->{'字號'});
+                // 上游字號本身錯（例：1080415070300100「院總第850號政府委員提案第16643230982272220966號之1」）：
+                // 跟上面格式不符一樣，跳過關係文書、照常匯入，不要讓整批停住
+                error_log("{$billNo} 字號格式不正確，跳過關係文書: " . $values->{'字號'});
+                break;
             }
             $values->{'提案編號'} = sprintf("%d%s%d",
                 intval($matches[1]),
