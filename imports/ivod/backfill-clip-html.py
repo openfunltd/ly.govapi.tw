@@ -48,16 +48,20 @@ def main():
     pi = 0
     last = 0.0
     bad_until = {}      # proxy → 這個時間以前跳過
-    streak = 0          # 連續 5xx／逾時／429 次數
+    streak = 0          # 連續失敗的編號數（不是請求數）
+    # 單一編號的頁面壞掉（2026-12-26：72572～72576 每次都回 HTTP 500、傳到一半斷線 ChunkedEncodingError，
+    # 其他編號 0.4 秒正常），原本每次重試都算進連續錯誤，每 10 分鐘才前進一頁。改成同一頁失敗 2 次就記缺漏換下一頁，
+    # 連續 5 個不同編號都失敗才當成立法院出問題、停 10 分鐘
     for v in range(start, a.to - 1, -1):
         target = os.path.join(HERE, 'html', f'clip-{v}.html')
         if os.path.exists(target):
             continue
         if v % 100 == 0:
             wait_load()
-        for attempt in range(3):
+        busy = False    # 這個編號有沒有遇到「伺服器忙」類的錯誤（逾時、連不上、429、502～504）
+        for attempt in range(2):
             if streak >= 5:
-                print(f'{time.strftime("%m-%d %H:%M:%S")} 連續 {streak} 次 5xx／逾時／429，停 10 分鐘', file=sys.stderr, flush=True)
+                print(f'{time.strftime("%m-%d %H:%M:%S")} 連續 {streak} 個編號抓不到，停 10 分鐘', file=sys.stderr, flush=True)
                 time.sleep(600)
                 streak = 0
             while True:
@@ -79,7 +83,9 @@ def main():
                 continue
             except Exception as e:
                 err += 1
-                streak += 1
+                # ChunkedEncodingError：伺服器回了 500 錯誤頁、傳到一半斷線，是這頁壞掉；逾時、連線錯誤才算伺服器忙
+                if not isinstance(e, requests.exceptions.ChunkedEncodingError):
+                    busy = True
                 print(f'{v}: {type(e).__name__}，重試', file=sys.stderr, flush=True)
                 continue
             if r.status_code in (403, 407):
@@ -88,7 +94,8 @@ def main():
                 continue
             if r.status_code >= 500 or r.status_code == 429:
                 err += 1
-                streak += 1
+                if r.status_code != 500:
+                    busy = True
                 print(f'{v}: HTTP {r.status_code}，重試', file=sys.stderr, flush=True)
                 continue
             streak = 0
@@ -104,7 +111,10 @@ def main():
                 miss += 1
             break
         else:
-            with open(MISSING, 'a') as f:      # 三次都失敗：記下來，之後可以用 --from/--to 單獨補
+            # 只有伺服器忙類的錯誤才算連續失敗；單頁壞掉（72550～72576 一整段回 500，其他編號正常）不退避
+            if busy:
+                streak += 1
+            with open(MISSING, 'a') as f:      # 兩次都失敗：記下來，之後可以用 --from/--to 單獨補
                 f.write(f'clip-{v}\terror\n')
         with open(STATE, 'w') as f:
             f.write(str(v))
