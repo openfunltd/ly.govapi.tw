@@ -7,7 +7,6 @@ ivod-wav.php 在環境變數 IVOD_VIDEO_DIR（不公開的固定目錄，例 imp
     infra 2026-12-22：12 核 CPU 被吃滿、一天自動降速 10 次，原本 2 支（每支 python 約 1.5 核＋ffmpeg 約 1.4 核）改成 1 支
   - 結果寫到 IVOD_FRAMES_DIR（預設 imports/ivod/frames）/{id}/（result.json＋頭像、投影片、表決等小圖），成功就刪 mp4；
     中斷或失敗留下的半套結果會清掉，ivod-wav 寫到一半的 .tmp.mp4 超過 2 小時沒動也清掉
-  - 會議名稱有「公聽會」的（ivod-data/{id}.json）單人鏡頭的臉也收（外部專家不會出現在質詢的左右分割畫面）
   - 分析成功就跑 publish-frames.py 發布給 lymeet 用的成品（目前是投影片的 slides.json＋縮圖，放 lydata/ivod-frames/{id}/），
     並在 faces/ 放空的 index.html 讓目錄列表看不到人臉檔名；
     發布失敗只印錯誤、不算分析失敗，下一輪看到已經分析過但還沒發布的會補
@@ -47,13 +46,6 @@ def publish(vid):
         print('  ' + r.stdout.strip())
     else:
         print(f'  {vid} 發布失敗：' + r.stderr.strip()[-300:], file=sys.stderr)
-
-
-def meeting_name(vid):
-    try:
-        return json.load(open(os.path.join(HERE, 'ivod-data', f'full-{vid}.json'), encoding='utf-8')).get('會議名稱') or ''
-    except (OSError, ValueError):
-        return ''
 
 
 def duration(path):
@@ -153,12 +145,11 @@ def main():
                 print(f'[slowdown] {time.strftime("%F %T")} 降速解除，繼續', file=sys.stderr, flush=True)
                 waiting_slow = False
             todo.pop(0)
-            hearing = '公聽會' in meeting_name(vid)
-            print(f'{vid}: {secs / 60:.0f} 分鐘' + ('（公聽會，單人鏡頭也抓臉）' if hearing else ''), flush=True)
+            print(f'{vid}: {secs / 60:.0f} 分鐘', flush=True)
             if a.dry:
                 LAUNCHED.append(vid)
                 continue
-            running[vid] = launch(vid, path, secs, hearing, out_root, start + a.max_minutes * 60 + 300)
+            running[vid] = launch(vid, path, secs, out_root, start + a.max_minutes * 60 + 300)
             LAUNCHED.append(vid)
         if not running and (stop or not todo or a.dry):
             break
@@ -168,11 +159,11 @@ def main():
 LAUNCHED = []          # 這一輪開跑過的影片
 
 
-def launch(vid, path, secs, hearing, out_root, round_end):
+def launch(vid, path, secs, out_root, round_end):
     partial = os.path.join(out_root, vid)
     if os.path.isdir(partial):          # 上一輪中斷留下的半套結果
         shutil.rmtree(partial)
-    cmd = ['nice', '-n', '19', sys.executable, os.path.join(HERE, 'ivod_frames.py'), path, out_root, vid] + (['hearing'] if hearing else [])
+    cmd = ['nice', '-n', '19', sys.executable, os.path.join(HERE, 'ivod_frames.py'), path, out_root, vid]
     # 輸出寫暫存檔（同時跑兩支，用 PIPE 沒人讀會塞住）；自己一個 process group：逾時時連同 ffmpeg 一起砍
     out, err = tempfile.TemporaryFile('w+'), tempfile.TemporaryFile('w+')
     pr = subprocess.Popen(cmd, stdout=out, stderr=err, text=True, start_new_session=True,

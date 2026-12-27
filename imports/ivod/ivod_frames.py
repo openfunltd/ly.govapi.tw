@@ -1,13 +1,12 @@
 """IVOD 影片畫面分析：每秒一張畫面（ffmpeg 直接解碼進記憶體，不落地），找出
-  a. 人臉：只收質詢的左右分割畫面（官員一定會被質詢；單人鏡頭多半是委員，已有官網照片），公聽會另外收單人鏡頭（外部專家）；
-     同一支影片依長相分群（YuNet 偵測、SFace 特徵），每群留最清楚的 3 張整顆頭與出現時間
+  a. 畫面類型：左右分割、會議狀態看板、字卡、議場全景、投影片、其他（2026-12-27 起不再收集人臉，見 FaceCheck）
   b. 投影片：全螢幕、沒有人臉、文字多、連續兩秒不變；同一頁只留一張
   c. 表決畫面：黑底、四欄座位「編號＋姓名」依顏色（綠贊成、紅反對、黃棄權、白出席、灰未出席）；
      每次表決留兩頁最後畫面（倒數到 00:00 時），並讀出每格顏色
   d. 分段畫面：院會全螢幕字卡（休息、散會、完成立法程序後發言…）、議場牆上議程螢幕（法案、第幾條、三讀）、
      委員會「會議狀態」看板；內容變了才留
 用法：python ivod_frames.py 影片.mp4 輸出目錄 [影片編號]
-輸出：輸出目錄/{影片編號}/result.json 與圖片（faces/ slides/ votes/ cards/ wall/ status/）
+輸出：輸出目錄/{影片編號}/result.json 與圖片（slides/ votes/ cards/ wall/ status/）
 畫面版面（1280x720、中央分隔線、表決畫面格位）是 2026 年的 IVOD；300K 影片會先放大到 1280x720 再判斷。
 """
 import cv2, json, os, subprocess, sys, shutil, collections, tempfile
@@ -203,158 +202,30 @@ def is_vote(st):
     return st['black'] > 0.75 and (st['green'] > 0.002 or st['redtxt'] > 0.002)
 
 
-# ── 人臉 ──
+# ── 有沒有人臉（只用來分辨投影片／字卡和單人鏡頭）──
 
-class Faces:
+class FaceCheck:
+    """2026-12-27 起不再收集人臉（分群、頭像）：原本為了收官員長相，卻是處理瓶頸，收到的多半是已有聲紋和官網照片的委員；
+    之後要官員長相改用 pyannote 時間軸找官員說話的秒數，只抓那幾段 TS 取畫面（Ronny 決定）。
+    剩下的用途是投影片、字卡的判斷要排除單人鏡頭（邊緣多、灰底，不排除會被當成投影片）：
+    只在畫面像投影片／字卡時才偵測，用 640x360（2026-12-27 實測 5 段 10 分鐘片段，判斷結果跟原本全解析度完全一樣；
+    320x180 認不出委員會遠景鏡頭的小臉，遠景會被當成投影片）"""
+    SIZE = (640, 360)
+
     def __init__(self):
-        # 偵測用一半解析度（640x360），座標乘 2 回到 1280x720。2026-12-27 實測：偵測每張 68ms → 16ms，
-        # 質詢左右分割畫面是近景，10 分鐘片段的分群、出現秒數完全一樣（遠景小臉會漏，目前不收遠景）
-        self.det = cv2.FaceDetectorYN.create(os.path.join(MODELS, 'face_detection_yunet_2023mar.onnx'), '', (W // 2, H // 2), 0.7, 0.3, 50)
-        self.rec = cv2.FaceRecognizerSF.create(os.path.join(MODELS, 'face_recognition_sface_2021dec.onnx'), '')
-        self.clusters = []
-        self.last = {}   # 每一邊上一秒的臉（沿用特徵用）
-        self.eyes = None
-        if os.path.exists(os.path.join(MODELS, 'face_landmarker.task')):
-            try:
-                import mediapipe as mp
-                from mediapipe.tasks.python import vision, BaseOptions
-                self.mp = mp
-                self.eyes = vision.FaceLandmarker.create_from_options(vision.FaceLandmarkerOptions(
-                    base_options=BaseOptions(model_asset_path=os.path.join(MODELS, 'face_landmarker.task')),
-                    output_face_blendshapes=True, num_faces=1))
-            except ImportError:
-                pass
+        self.det = cv2.FaceDetectorYN.create(os.path.join(MODELS, 'face_detection_yunet_2023mar.onnx'), '', self.SIZE, 0.7, 0.3, 50)
 
-    def eye_open(self, crop):
-        """眼睛張開且沒往下看的程度 0～1（MediaPipe 的 eyeBlink、eyeLookDown）；沒裝 MediaPipe 回 None"""
-        if self.eyes is None:
-            return None
-        r = self.eyes.detect(self.mp.Image(image_format=self.mp.ImageFormat.SRGB, data=cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)))
-        if not r.face_blendshapes:
-            return 0.0
-        b = {c.category_name: c.score for c in r.face_blendshapes[0]}
-        blink = (b['eyeBlinkLeft'] + b['eyeBlinkRight']) / 2
-        down = (b['eyeLookDownLeft'] + b['eyeLookDownRight']) / 2
-        return (1 - blink) * (1 - down)
-
-    def detect(self, img):
-        _, fs = self.det.detect(cv2.resize(img, (W // 2, H // 2), interpolation=cv2.INTER_AREA))
-        if fs is None:
-            return []
-        fs[:, :14] *= 2
-        return fs.tolist()
-
-    @staticmethod
-    def frontal(f):
-        ex1, ex2, nx = f[4], f[6], f[8]
-        w = abs(ex2 - ex1) or 1
-        return max(0.0, 1 - abs(nx - (ex1 + ex2) / 2) / w * 2)
-
-    @staticmethod
-    def head_box(f, lo, hi):
-        x, y, w, h = f[:4]
-        cx = x + w / 2
-        return int(max(lo, cx - w * 1.15)), int(max(0, y - h * 0.6)), int(min(hi, cx + w * 1.15)), int(min(H, y + h * 1.35))
-
-    def add(self, sec, img, faces, div):
-        """左右分割畫面每邊取最大的臉；沒有分隔線時取整張最大的臉（單人鏡頭）"""
-        sides = [(div, W), (0, div)] if div else [(0, W)]
-        for lo, hi in sides:
-            fs = [f for f in faces if lo <= f[0] + f[2] / 2 < hi]
-            if not fs:
-                continue
-            f = max(fs, key=lambda f: f[2] * f[3])
-            if f[2] < 60:
-                continue
-            crop = self.rec.alignCrop(img, np.array(f[:15], dtype=np.float32))
-            # 同一邊、上一秒同位置（IoU ≥ 0.5）、臉部小圖幾乎沒變：沿用上一秒的特徵與群，不再跑 SFace（每張約 33ms），
-            # 最多 10 秒強制重算一次。2026-12-27 實測 10 分鐘片段 SFace 926 次 → 344 次，分群與出現秒數不變
-            key = 'right' if lo > 0 else ('left' if div else 'full')
-            thumb = cv2.resize(cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY), (24, 24), interpolation=cv2.INTER_AREA).astype(np.int16)
-            last = self.last.get(key)
-            reuse = bool(last and last['sec'] == sec - 1 and sec - last['rec_sec'] < 10 and iou(last['box'], f) >= 0.5
-                         and float(np.abs(thumb - last['thumb']).mean()) < 12)
-            if reuse:
-                e = last['e']
-            else:
-                e = self.rec.feature(crop).flatten()
-                e = e / np.linalg.norm(e)
-            sharp = cv2.Laplacian(cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY), cv2.CV_64F).var()
-            score = f[14] * self.frontal(f) * min(1.0, f[2] / 120) * min(1.0, sharp / 150)
-            best, bs = (last['cluster'], 1.0) if reuse else (None, 0.45)
-            for c in ([] if reuse else self.clusters):
-                s = float(e @ c['mean'])
-                if s > bs:
-                    best, bs = c, s
-            if best is None:
-                best = {'sum': np.zeros_like(e), 'mean': e, 'secs': [], 'pitch': [], 'pool': [], 'side': collections.Counter()}
-                self.clusters.append(best)
-            self.last[key] = {'sec': sec, 'box': f[:4], 'thumb': thumb, 'e': e, 'cluster': best,
-                              'rec_sec': last['rec_sec'] if reuse else sec}
-            best['sum'] += e
-            best['mean'] = best['sum'] / np.linalg.norm(best['sum'])
-            best['secs'].append(sec)
-            best['side']['right' if lo > 0 else ('left' if div else 'full')] += 1
-            # 抬頭程度：鼻尖在眼睛到嘴巴之間的位置（低頭時鼻尖往嘴巴靠，比值變大）
-            pitch = float((f[9] - (f[5] + f[7]) / 2) / max(1.0, (f[11] + f[13]) / 2 - (f[5] + f[7]) / 2))
-            best['pitch'].append(pitch)
-            score *= max(0.0, 1 - max(0.0, pitch - 0.5) * 4)   # 低頭扣分：比值 0.5 以下不扣，0.75 以上為 0
-            # 候選池：留分數最高的 POOL 張（含特徵），最後再依抬頭與典型程度挑
-            if len(best['pool']) < self.POOL or score > best['pool'][-1][0]:
-                x0, y0, x1, y1 = self.head_box(f, lo, hi)
-                best['pool'].append((score, sec, img[y0:y1, x0:x1].copy(), e, pitch))
-                best['pool'].sort(key=lambda t: -t[0])
-                del best['pool'][self.POOL:]
-
-    POOL = 40
-
-    def pick(self, c, n=3, gap=30):
-        """挑頭像：候選池（已依正臉、清晰、沒低頭排過）裡，先排除跟整群平均不像的（側臉、認錯人），
-        再依「分數 × 眼睛張開且沒往下看」排序（沒裝 MediaPipe 時改用抬頭比值篩），彼此至少隔 gap 秒"""
-        cand = [t for t in c['pool'] if float(t[3] @ c['mean']) >= 0.5] or c['pool']
-        eyes = [self.eye_open(t[2]) for t in cand]
-        if eyes and eyes[0] is not None:
-            order = sorted(zip(cand, eyes), key=lambda te: -te[0][0] * te[1])
-            cand = [t for t, _ in order]
-            val = {id(t): t[0] * e for t, e in order}
-        else:
-            lo, mid = np.percentile(c['pitch'], [10, 40])
-            cand = [t for t in cand if lo <= t[4] <= mid] or cand
-            cand.sort(key=lambda t: -float(t[3] @ c['mean']))
-            val = {id(t): float(t[3] @ c['mean']) for t in cand}
-        out = []
-        for t in cand:
-            if all(abs(t[1] - o[1]) >= gap for o in out):
-                out.append(t)
-            if len(out) >= n:
-                break
-        return [(val[id(t)], t[1], t[2]) for t in out]
+    def has_face(self, img):
+        _, fs = self.det.detect(cv2.resize(img, self.SIZE, interpolation=cv2.INTER_AREA))
+        return fs is not None and len(fs) > 0
 
 
-def iou(a, b):
-    """兩個 (x, y, w, h) 框的交集／聯集"""
-    iw = max(0.0, min(a[0] + a[2], b[0] + b[2]) - max(a[0], b[0]))
-    ih = max(0.0, min(a[1] + a[3], b[1] + b[3]) - max(a[1], b[1]))
-    inter = iw * ih
-    return inter / (a[2] * a[3] + b[2] * b[3] - inter + 1e-9)
-
-
-def ranges(secs, gap=3):
-    out = []
-    for s in secs:
-        if out and s - out[-1][1] <= gap:
-            out[-1][1] = s
-        else:
-            out.append([s, s])
-    return out
-
-
-def analyze(path, out_root, vid, single_faces=False):
+def analyze(path, out_root, vid):
     od = os.path.join(out_root, str(vid))
     shutil.rmtree(od, ignore_errors=True)
-    for d in ('faces', 'slides', 'votes', 'cards', 'wall', 'status'):
+    for d in ('slides', 'votes', 'cards', 'wall', 'status'):
         os.makedirs(os.path.join(od, d), exist_ok=True)
-    F = Faces()
+    F = FaceCheck()
     kinds = collections.Counter()
     slides, cards, walls, boards, votes = [], [], [], [], []
     vote_cur = None
@@ -418,17 +289,15 @@ def analyze(path, out_root, vid, single_faces=False):
             prev = (sec, img, hsh, 'vote')
             continue
         close_vote() if vote_cur and sec - vote_cur['to'] > 5 else None
-        faces = F.detect(img)
         div = divider(img)
         if div:
             kinds['左右分割'] += 1
-            F.add(sec, img, faces, div)
             kind = 'split'
         elif st['blue'] > 0.35:
             kinds['會議狀態'] += 1
             keep(boards, 'status', sec, img, hsh, thr=6, last_only=True)
             kind = 'status'
-        elif st['gray'] > 0.6 and not faces:
+        elif st['gray'] > 0.6 and not F.has_face(img):
             kinds['字卡'] += 1
             keep(cards, 'cards', sec, img, hsh, thr=4, last_only=True)
             kind = 'card'
@@ -449,7 +318,7 @@ def analyze(path, out_root, vid, single_faces=False):
                     walls.append(x)
             prev_wall = (sec, wh)
             kind = 'wide'
-        elif not faces and edge_density(img) > 0.03:
+        elif edge_density(img) > 0.03 and not F.has_face(img):
             kinds['投影片'] += 1
             kind = 'slide'
             # 淡入淡出的過場不收：要跟上一秒幾乎一樣才算
@@ -457,41 +326,23 @@ def analyze(path, out_root, vid, single_faces=False):
                 keep(slides, 'slides', sec, img, hsh, extra={'secs': 0}, thr=8)['secs'] += 1
         else:
             kinds['其他'] += 1
-            # 單人鏡頭大多是委員（已有官網照片）或之後會在質詢的左右分割畫面再出現的官員，只有公聽會（外部專家）才收
-            if faces and single_faces:
-                F.add(sec, img, faces, None)
             kind = 'other'
         prev = (sec, img, hsh, kind)
     close_vote()
 
-    heads = []
-    for k, c in enumerate(sorted(F.clusters, key=lambda c: -len(c['secs']))):
-        if len(c['secs']) < 5:
-            continue
-        files = []
-        for j, (score, sec, crop) in enumerate(F.pick(c)):
-            fn = f'faces/{k:03d}-{j}.jpg'
-            cv2.imwrite(os.path.join(od, fn), crop, [cv2.IMWRITE_JPEG_QUALITY, 92])
-            files.append({'file': fn, 'sec': sec, 'score': round(float(score), 3)})
-        heads.append({'cluster': k, 'n': len(c['secs']), 'side': dict(c['side']), 'ranges': ranges(c['secs']),
-                      'files': files, 'emb': [round(float(v), 5) for v in c['mean']]})
     clean = lambda lst: [{k: v for k, v in x.items() if k != '_h'} for x in lst]
-    result = {'id': vid, 'seconds': sum(kinds.values()), 'kinds': dict(kinds), 'decode': DECODE_LOG, 'faces': heads,
+    result = {'id': vid, 'seconds': sum(kinds.values()), 'kinds': dict(kinds), 'decode': DECODE_LOG,
               'slides': clean(slides), 'votes': votes, 'cards': clean(cards), 'wall': clean(walls), 'status': clean(boards)}
     with open(os.path.join(od, 'result.json'), 'w', encoding='utf-8') as f:
         json.dump(result, f, ensure_ascii=False)
-    if F.eyes is not None:
-        F.eyes.close()      # 不關的話 Python 結束時 MediaPipe 的解構會印一段例外到 stderr
-        F.eyes = None
     return result
 
 
 if __name__ == '__main__':
     path, out_root = sys.argv[1], sys.argv[2]
     vid = sys.argv[3] if len(sys.argv) > 3 else os.path.basename(path).split('.')[0]
-    # 第 4 個參數 hearing：公聽會，單人鏡頭的臉也收
-    r = analyze(path, out_root, vid, single_faces=len(sys.argv) > 4 and sys.argv[4] == 'hearing')
-    print(vid, r['seconds'], '秒', r['kinds'], '｜人臉群', len(r['faces']), '投影片', len(r['slides']), '表決', len(r['votes']),
+    r = analyze(path, out_root, vid)
+    print(vid, r['seconds'], '秒', r['kinds'], '｜投影片', len(r['slides']), '表決', len(r['votes']),
           '字卡', len(r['cards']), '牆上螢幕', len(r['wall']), '會議狀態', len(r['status']))
     for v in r['votes']:
         print('  表決', v['from'], '贊成', v['贊成'], '反對', v['反對'], '棄權', v['棄權'])
