@@ -78,8 +78,8 @@ foreach ($books as $book) {
     if (file_exists($txt)) {
         // 只讀開頭 4000 bytes，可能切在 UTF-8 字元中間，先去掉不完整的字元，不然 /u 整段比對失敗
         $head = preg_replace('#\s+#u', '', mb_convert_encoding(file_get_contents($txt, false, null, 0, 4000), 'UTF-8', 'UTF-8'));
-        if (preg_match('#中華民國(\d+)年(\d+)月(\d+)日\(星期.\)出版#u', $head, $dm)) {
-            $gazette['published_at'] = sprintf('%04d-%02d-%02d', 1911 + $dm[1], $dm[2], $dm[3]);
+        if ($date = cover_date($head)) {
+            $gazette['published_at'] = $date;
             $stat['with_date'] ++;
         }
     }
@@ -103,3 +103,66 @@ if (!$dry) {
     Elastic::dbBulkCommit();
 }
 echo json_encode($stat) . "\n";
+
+/**
+ * 封面的出版日期。89～100 卷有三種寫法（2026-12-27 看 1,314 冊）：
+ *   「中華民國100年3月22日(星期二)出版」、「出版日期中華民國97年8月7日（星期四）」、
+ *   國字數字「中華民國九十三年九月十三日︵星期一︶」（直排括號，第一個日期就是封面；有「元月」「廿」「卅」、漏掉「日」、相容字㈨㈪、沒括號的）
+ * 星期要對得上日期才採用，對不上就空著
+ */
+function cover_date($head)
+{
+    // 相容字（㆗、㈨、㈪）用 NFKC 轉回一般字，括號一律拿掉（有半形、全形、直排︵︶，也有沒括號的）
+    $h = preg_replace('#[()]#u', '', Normalizer::normalize($head, Normalizer::FORM_KC));
+    $cn = '〇○零一二三四五六七八九十百廿卅';
+    if (!preg_match("#中華民國(\\d+)年(\\d+)月(\\d+)日星期(.)出版#u", $h, $m)
+        and !preg_match("#出版日期中華民國(\\d+)年(\\d+)月(\\d+)日星期(.)#u", $h, $m)
+        and !preg_match("#中華民國([{$cn}]+)年([元{$cn}]+)月([{$cn}]+)日?星期(.)#u", $h, $m)) {
+        return null;
+    }
+    [$y, $mo, $d] = array_map(fn($x) => cn_number(str_replace(['元', '廿', '卅'], ['一', '二十', '三十'], $x)), [$m[1], $m[2], $m[3]]);
+    if (!$y or !$mo or !$d or !checkdate($mo, $d, 1911 + $y)) {
+        return null;
+    }
+    $date = sprintf('%04d-%02d-%02d', 1911 + $y, $mo, $d);
+    $weekdays = ['日', '一', '二', '三', '四', '五', '六'];
+    if ($weekdays[date('w', strtotime($date))] !== $m[4]) {
+        return null;
+    }
+    return $date;
+}
+
+// 阿拉伯數字或國字數字（九十三、一百、一○一、十二）轉整數
+function cn_number($s)
+{
+    if (ctype_digit($s)) {
+        return intval($s);
+    }
+    $digits = ['〇' => 0, '○' => 0, '零' => 0, '一' => 1, '二' => 2, '三' => 3, '四' => 4, '五' => 5, '六' => 6, '七' => 7, '八' => 8, '九' => 9];
+    $chars = preg_split('//u', $s, -1, PREG_SPLIT_NO_EMPTY);
+    if (!in_array('十', $chars) and !in_array('百', $chars)) {
+        // 逐字讀：一○一 = 101
+        $n = 0;
+        foreach ($chars as $c) {
+            if (!isset($digits[$c])) return null;
+            $n = $n * 10 + $digits[$c];
+        }
+        return $n;
+    }
+    $n = 0;
+    $cur = 0;
+    foreach ($chars as $c) {
+        if (isset($digits[$c])) {
+            $cur = $digits[$c];
+        } elseif ($c === '十') {
+            $n += ($cur ?: 1) * 10;
+            $cur = 0;
+        } elseif ($c === '百') {
+            $n += ($cur ?: 1) * 100;
+            $cur = 0;
+        } else {
+            return null;
+        }
+    }
+    return $n + $cur;
+}
