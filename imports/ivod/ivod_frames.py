@@ -207,9 +207,12 @@ def is_vote(st):
 
 class Faces:
     def __init__(self):
-        self.det = cv2.FaceDetectorYN.create(os.path.join(MODELS, 'face_detection_yunet_2023mar.onnx'), '', (W, H), 0.7, 0.3, 50)
+        # 偵測用一半解析度（640x360），座標乘 2 回到 1280x720。2026-12-27 實測：偵測每張 68ms → 16ms，
+        # 質詢左右分割畫面是近景，10 分鐘片段的分群、出現秒數完全一樣（遠景小臉會漏，目前不收遠景）
+        self.det = cv2.FaceDetectorYN.create(os.path.join(MODELS, 'face_detection_yunet_2023mar.onnx'), '', (W // 2, H // 2), 0.7, 0.3, 50)
         self.rec = cv2.FaceRecognizerSF.create(os.path.join(MODELS, 'face_recognition_sface_2021dec.onnx'), '')
         self.clusters = []
+        self.last = {}   # 每一邊上一秒的臉（沿用特徵用）
         self.eyes = None
         if os.path.exists(os.path.join(MODELS, 'face_landmarker.task')):
             try:
@@ -235,8 +238,11 @@ class Faces:
         return (1 - blink) * (1 - down)
 
     def detect(self, img):
-        _, fs = self.det.detect(img)
-        return [] if fs is None else fs.tolist()
+        _, fs = self.det.detect(cv2.resize(img, (W // 2, H // 2), interpolation=cv2.INTER_AREA))
+        if fs is None:
+            return []
+        fs[:, :14] *= 2
+        return fs.tolist()
 
     @staticmethod
     def frontal(f):
@@ -261,18 +267,30 @@ class Faces:
             if f[2] < 60:
                 continue
             crop = self.rec.alignCrop(img, np.array(f[:15], dtype=np.float32))
-            e = self.rec.feature(crop).flatten()
-            e = e / np.linalg.norm(e)
+            # 同一邊、上一秒同位置（IoU ≥ 0.5）、臉部小圖幾乎沒變：沿用上一秒的特徵與群，不再跑 SFace（每張約 33ms），
+            # 最多 10 秒強制重算一次。2026-12-27 實測 10 分鐘片段 SFace 926 次 → 344 次，分群與出現秒數不變
+            key = 'right' if lo > 0 else ('left' if div else 'full')
+            thumb = cv2.resize(cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY), (24, 24), interpolation=cv2.INTER_AREA).astype(np.int16)
+            last = self.last.get(key)
+            reuse = bool(last and last['sec'] == sec - 1 and sec - last['rec_sec'] < 10 and iou(last['box'], f) >= 0.5
+                         and float(np.abs(thumb - last['thumb']).mean()) < 12)
+            if reuse:
+                e = last['e']
+            else:
+                e = self.rec.feature(crop).flatten()
+                e = e / np.linalg.norm(e)
             sharp = cv2.Laplacian(cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY), cv2.CV_64F).var()
             score = f[14] * self.frontal(f) * min(1.0, f[2] / 120) * min(1.0, sharp / 150)
-            best, bs = None, 0.45
-            for c in self.clusters:
+            best, bs = (last['cluster'], 1.0) if reuse else (None, 0.45)
+            for c in ([] if reuse else self.clusters):
                 s = float(e @ c['mean'])
                 if s > bs:
                     best, bs = c, s
             if best is None:
                 best = {'sum': np.zeros_like(e), 'mean': e, 'secs': [], 'pitch': [], 'pool': [], 'side': collections.Counter()}
                 self.clusters.append(best)
+            self.last[key] = {'sec': sec, 'box': f[:4], 'thumb': thumb, 'e': e, 'cluster': best,
+                              'rec_sec': last['rec_sec'] if reuse else sec}
             best['sum'] += e
             best['mean'] = best['sum'] / np.linalg.norm(best['sum'])
             best['secs'].append(sec)
@@ -311,6 +329,14 @@ class Faces:
             if len(out) >= n:
                 break
         return [(val[id(t)], t[1], t[2]) for t in out]
+
+
+def iou(a, b):
+    """兩個 (x, y, w, h) 框的交集／聯集"""
+    iw = max(0.0, min(a[0] + a[2], b[0] + b[2]) - max(a[0], b[0]))
+    ih = max(0.0, min(a[1] + a[3], b[1] + b[3]) - max(a[1], b[1]))
+    inter = iw * ih
+    return inter / (a[2] * a[3] + b[2] * b[3] - inter + 1e-9)
 
 
 def ranges(secs, gap=3):
