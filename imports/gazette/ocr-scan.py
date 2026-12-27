@@ -63,6 +63,13 @@ def is_off_day(d):
     return c['off'] if c else d.weekday() >= 5
 
 
+def busy_hours():
+    """平日 09～19 才看 io full（infra 2026-12-27）：io full 是全機指標，瓶頸在 data-20t-1（sdb）上很多短命程式的小隨機讀取，
+    整冊 OCR 幾乎不碰磁碟，停下來也不會讓 IO 變好；週末、夜間不看，load1 與降速旗標照舊遵守"""
+    now = datetime.datetime.now()
+    return not is_off_day(now) and 9 <= now.hour < 19
+
+
 def slots_now():
     """這個時間 lyapi 可用的 paddleocr 連線數（跟 ocr-images.py 合計）；0 表示時段外"""
     now = datetime.datetime.now()
@@ -138,7 +145,7 @@ def wait_turn(slot):
                     why = '降速中'
                 elif load > (20 if paused else 25):
                     why = f'load1 {load:.1f}'
-                elif io > 20:
+                elif io > 20 and busy_hours():
                     why = f'io full avg60 {io:.1f}'
         if not why:
             if paused:
