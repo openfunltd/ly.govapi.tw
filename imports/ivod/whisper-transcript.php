@@ -63,7 +63,8 @@ function asr_submit($wav_name) {
 //   - 隔天要上班的話 23:00 以後不送新的歷史 job
 //   - 新 IVOD 一律優先，在途總數照舊最多 3 個，其中歷史最多 2 個（2026-12-25 infra：ccdata 假日也送議會歷史錄影，固定 1 個）；
 //     ocr-images.py 在跑時歷史最多 1 個（讓 OCR、ccdata 的 ASR 有空間）
-//   - 最近 10 個 job 的排隊時間中位數超過 60 秒，或 30 分鐘內送件被拒（429 等）2 次以上，就先不送歷史
+//   - 最近 1 小時內結束的 job（最多看 10 個）排隊時間中位數超過 60 秒，或 30 分鐘內送件被拒（429 等）2 次以上，就先不送歷史
+//     （2026-12-27 起只看 1 小時內的：原本不限時間，12-26 凌晨最後幾個歷史 job 排隊較久，之後不送就沒有新 job 更新中位數，週末整天卡住）
 // 每個 job 結束記一行到 ivod-asr-log.jsonl（排隊／處理秒數、音訊長度、是否歷史），每天的回報從這裡算
 // ──────────────────────────────────────────────
 
@@ -114,7 +115,7 @@ function history_cap() {
     $q = [];
     $rejects = 0;
     foreach ($rows as $r) {
-        if (isset($r->queued_s)) $q[] = $r->queued_s;
+        if (isset($r->queued_s) && ($r->at ?? 0) > time() - 3600) $q[] = $r->queued_s;
         if (($r->status ?? '') === 'submit_fail' && $r->at > time() - 1800) $rejects++;
     }
     $q = array_slice($q, -10);
