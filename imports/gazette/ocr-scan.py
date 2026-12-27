@@ -99,7 +99,10 @@ gate_lock = threading.Lock()
 
 
 # infra 2026-12-26：ocr-images.py 被 429 擋太多次，先最多 1 條，確認第一冊的 429 次數後再開到 2 條（max_slots=2）
-MAX_SLOTS = int(os.getenv('max_slots') or 2)
+# 2026-12-27 12:07 起開 2 條，12:10 起一直遇到 429（到 14:48 共 110 次、累計等 21,085 秒），照 infra 規則退回 1 條。
+# infra 查到 429 不是連線數限制：internal-api 的 paddleocr 設了讓路給 asr-tool（gpuYieldTo），asr-tool 有工作時新請求一律 429，
+# 12:10 剛好是假日歷史 ASR 開始忙；paddleocr 本身能同時處理 2 個。之後在 asr-tool 閒著的時段（平日晚上）再試 2 條
+MAX_SLOTS = int(os.getenv('max_slots') or 1)
 r429 = {'n': 0, 'wait': 0.0, 'logged': 0}
 
 
