@@ -1,7 +1,7 @@
 """補下載舊的 Full 影片給畫面分析（cron/1hr/ivod-frames.php → run-frames.py 會接手分析、跑完刪影片）。
 
 新影片由 ivod-wav-full.php 轉 wav 時順便存下；這支補 cron 接上之前就轉完的。
-  - 一次只抓一支，TS 分段依序下載、不並行（不要對立法院造成負擔），1M 畫質
+  - 一次只抓一支，TS 分段依序下載、不並行（不要對立法院造成負擔），1M 畫質；6632（2013-09）以前的舊影片只有 300K，改抓 300K（見 FIRST_1M_ID）
   - 存到 IVOD_VIDEO_DIR（預設 imports/ivod/video-cache）/{id}.mp4；分段先放 {id}.parts/，接好才改名，失敗就清掉
   - video-cache 裡待分析的影片超過 --max-gb（預設 8）就等分析消化；系統碟剩不到 50GB 就停
   - 已分析過（frames/{id}/result.json）、已經在 video-cache、失敗 3 次的跳過
@@ -59,9 +59,19 @@ def get(url, tries=5):
             time.sleep(10 * (a + 1))
 
 
+# 舊的 Full 只有 300K：2026-12-27 逐支試 1M 串流，6605（2013-06-27）以前都是 404，6632（2013-09-17 起）以後都有，
+# 中間 6606～6631 沒有這些編號。所以 6632 以前抓 300K，其他抓 1M
+FIRST_1M_ID = 6632
+
+
 def segments(vid):
-    """Full 1M 的 TS 分段網址：播放頁 → playlist.m3u8（主清單）→ chunklist → .ts（只收 .ts，見 ivod-wav.php 的事故說明）"""
-    page = get(f'https://ivod.ly.gov.tw/Play/Full/1M/{vid}').decode()
+    """Full 的 TS 分段網址：編號小於 FIRST_1M_ID 抓 300K，其他抓 1M"""
+    return segments_q(vid, '1M' if int(vid) >= FIRST_1M_ID else '300K')
+
+
+def segments_q(vid, quality):
+    """TS 分段網址：播放頁 → playlist.m3u8（主清單）→ chunklist → .ts（只收 .ts，見 ivod-wav.php 的事故說明）"""
+    page = get(f'https://ivod.ly.gov.tw/Play/Full/{quality}/{vid}').decode()
     m = re.search(r'readyPlayer\("([^"]+\.m3u8)"', page)
     if not m:
         if '不存在的網頁' in page:
