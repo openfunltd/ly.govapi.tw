@@ -98,8 +98,13 @@ recent_lock = threading.Lock()
 gate_lock = threading.Lock()
 
 
+# infra 2026-12-26：ocr-images.py 被 429 擋太多次，先最多 1 條，確認第一冊的 429 次數後再開到 2 條（max_slots=2）
+MAX_SLOTS = int(os.getenv('max_slots') or 2)
+r429 = {'n': 0, 'wait': 0.0, 'logged': 0}
+
+
 def allowed():
-    n = slots_now()
+    n = min(slots_now(), MAX_SLOTS)
     if n and other_ocr_running():
         return -1
     with recent_lock:
@@ -109,7 +114,7 @@ def allowed():
 
 
 def wait_turn(slot):
-    """第 slot 條（0 起算）可以送時回傳 True；時段外回傳 False"""
+    """第 slot 條（0 起算）可以送時回傳 True；時段外回傳 False；這時段用不到這一條回傳 None（交給其他條做完這冊）"""
     paused = None
     while True:
         if time.time() > DEADLINE:
@@ -121,7 +126,7 @@ def wait_turn(slot):
         if n < 0:
             why = 'ocr-images.py 在跑'
         elif slot >= n:
-            why = f'這時段只能 {n} 條'
+            return None
         else:
             with gate_lock:
                 load = os.getloadavg()[0]
@@ -167,7 +172,16 @@ def ocr(session, key, data, ctype, name):
             recent.append(time.time() - t)
             del recent[:-20]
         if r.status_code == 429:
-            time.sleep(int(r.headers.get('Retry-After') or 5))
+            # 等待時間每次加倍（Retry-After 或 5 秒起，最多 10 分鐘）；前 5 次記下回應，查是誰擋的
+            w = min(int(r.headers.get('Retry-After') or 5) * 2 ** min(attempt, 7), 600)
+            with recent_lock:
+                r429['n'] += 1
+                r429['wait'] += w
+                if r429['logged'] < 5:
+                    r429['logged'] += 1
+                    hdr = {k: v for k, v in r.headers.items() if k.lower() not in ('set-cookie', 'authorization')}
+                    log(f'{name}: 429 等 {w} 秒；header {json.dumps(hdr, ensure_ascii=False)}；body {r.text[:300]!r}')
+            time.sleep(w)
             continue
         if r.status_code in (502, 503, 504):
             time.sleep(30)
@@ -209,6 +223,10 @@ def progress(add_books, add_pages, add_sec):
     st['pages'] += add_pages
     st['sec'] = round(st['sec'] + add_sec, 1)
     st['sec_per_page'] = round(st['sec'] / st['pages'], 2) if st['pages'] else None
+    st['r429'] = st.get('r429', 0) + r429['n']
+    st['wait429'] = round(st.get('wait429', 0) + r429['wait'], 1)
+    r429['n'] = 0
+    r429['wait'] = 0.0
     st['updated_at'] = datetime.datetime.now().astimezone().isoformat(timespec='seconds')
     json.dump(st, open(p + '.tmp', 'w'))
     os.replace(p + '.tmp', p)
@@ -240,10 +258,12 @@ def do_book(session, key, gid, path):
                 if not queue:
                     return
                 i = queue.pop(0)
-            if not wait_turn(slot):
+            ok = wait_turn(slot)
+            if not ok:
                 with lock:
                     queue.insert(0, i)
-                stop.set()
+                if ok is False:
+                    stop.set()
                 return
             data, w, h, ctype = page_image(mydoc, i)
             items, sec = ocr(session, key, data, ctype, f'{gid}-p{i}')
@@ -258,8 +278,9 @@ def do_book(session, key, gid, path):
                 stat['pages'] += 1
                 stat['sec'] += sec
 
-    with concurrent.futures.ThreadPoolExecutor(2) as ex:
-        for f in [ex.submit(worker, s) for s in range(2)]:
+    # 執行緒數 = 連線上限；時段只給 1 條時第 2 條把頁還回去先結束，由第 1 條做完整冊
+    with concurrent.futures.ThreadPoolExecutor(MAX_SLOTS) as ex:
+        for f in [ex.submit(worker, s) for s in range(MAX_SLOTS)]:
             f.result()
     fp.close()
     finished = not stop.is_set() and not queue
@@ -273,7 +294,7 @@ def do_book(session, key, gid, path):
         os.remove(partial)
     st = progress(1 if finished else 0, stat['pages'], stat['sec'])
     log(f'{gid} {"完成" if finished else "暫停"}：本次 {stat["pages"]} 頁（全冊 {len(doc)} 頁）；'
-        f'累計 {st["books"]} 冊 {st["pages"]} 頁、每頁 {st["sec_per_page"]} 秒')
+        f'累計 {st["books"]} 冊 {st["pages"]} 頁、每頁 {st["sec_per_page"]} 秒、429 共 {st["r429"]} 次等 {st["wait429"]} 秒')
     return finished
 
 
@@ -284,6 +305,7 @@ def main():
     limit = int(os.getenv('limit') or 0)
     key = api_key()
     session = requests.Session()
+    session.trust_env = False           # 內部服務不走 proxy（跟 ocr-images.py 一樣）
     n = 0
     for gid, path in books_todo():
         if not is_scan(path):
