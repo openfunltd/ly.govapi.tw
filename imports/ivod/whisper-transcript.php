@@ -32,17 +32,19 @@ function asr_get($job_id) {
     return json_decode($result);
 }
 
-function asr_submit($wav_name) {
+function asr_submit($wav_name, $live_lane = false) {
     global $asr_base, $api_key;
+    $body = [
+        'tool' => 'pipeline',
+        'input' => "local:{$wav_name}",
+        'params' => ['language' => 'zh', 'model_id' => 'medium', 'return_embeddings' => true],
+    ];
+    if ($live_lane) $body['priority'] = 'live';   // 借道 live 線（見 live_lane_free()）
     $curl = curl_init("{$asr_base}/jobs");
     curl_setopt_array($curl, [
         CURLOPT_RETURNTRANSFER => true,
         CURLOPT_POST => true,
-        CURLOPT_POSTFIELDS => json_encode([
-            'tool' => 'pipeline',
-            'input' => "local:{$wav_name}",
-            'params' => ['language' => 'zh', 'model_id' => 'medium', 'return_embeddings' => true],
-        ]),
+        CURLOPT_POSTFIELDS => json_encode($body),
         CURLOPT_HTTPHEADER => [
             "X-Api-Key: {$api_key}",
             'Content-Type: application/json',
@@ -65,7 +67,10 @@ function asr_submit($wav_name) {
 //   - 30 分鐘內送件被拒（429 等）2 次以上，就先不送歷史
 //     （2026-12-28 拿掉「最近 1 小時排隊中位數超過 60 秒就不送」：排隊多半是排在自己送的工作後面，會被自己觸發，
 //      12-28 15:12 起因此停送；之前 12-26 也因為這條週末整天卡住）
-// 每個 job 結束記一行到 ivod-asr-log.jsonl（排隊／處理秒數、音訊長度、是否歷史），每天的回報從這裡算
+//   - 沒有直播時，另外借道 asr-tool 的 live 線多送 1 支歷史（priority=live，2026-12-28 Ronny 同意、infra 定規則）：
+//     借道的同時最多 1 支（排隊＋執行都算；live 線忙時 asr-tool 會讓 live 工作去佔一般線，送 2 支第二支就擋到 ccdata、新 IVOD）；
+//     條件見 live_lane_free()；總共最多 3 支照舊，30 分鐘內被拒 2 次也一起停
+// 每個 job 結束記一行到 ivod-asr-log.jsonl（排隊／處理秒數、音訊長度、是否歷史、是否借道 live 線），每天的回報從這裡算
 // ──────────────────────────────────────────────
 
 $asr_log = $ivod_dir . '/ivod-asr-log.jsonl';
@@ -101,6 +106,26 @@ function history_cap() {
     }
     if ($rejects >= 2) return [0, "30 分鐘內送件被拒 {$rejects} 次"];
     return [1, ''];
+}
+
+// 能不能借道 live 線：回傳 [可以嗎, 原因]。確定沒有直播才借：
+//   - 每天 08:15～09:30 不送：手上那支要在 08:29 直播轉錄啟動前跑完；09:30 以後靠下面兩條判斷有沒有直播
+//   - live-asr.php 在跑就不送（它一直跑到當天設定的結束時間，直播結束了也一樣）
+//   - 任何會議室 5 分鐘內有新的直播錄音（森林 ivod-最新實況，包括臨時加開的會議）就不送
+// 已經送出的那支不收回，只是不送下一支
+function live_lane_free() {
+    $hm = intval(date('Hi'));
+    if ($hm >= 815 && $hm < 930) return [false, '08:15～09:30 讓給直播轉錄'];
+    exec('pgrep -f "^php live-asr.php"', $out);
+    if ($out) return [false, 'live-asr.php 在跑'];
+    $dir = '/srv/data-20t-1/user/open-forest/pure-tw.gov.ly.ivod-最新實況/' . date('Ymd');
+    foreach (glob($dir . '/*', GLOB_ONLYDIR) ?: [] as $room) {
+        if (@filemtime($room) > time() - 300) return [false, '會議室 ' . basename($room) . ' 在直播'];
+        foreach (glob($room . '/*.ts') ?: [] as $ts) {
+            if (@filemtime($ts) > time() - 300) return [false, '會議室 ' . basename($room) . ' 在直播'];
+        }
+    }
+    return [true, ''];
 }
 
 // pipeline 結果轉成向下相容的舊格式（同時保留 pipeline 原始結果）
@@ -233,7 +258,7 @@ function log_job_end($v, $result) {
     $info = json_decode(@file_get_contents($ivod_dir . "/ivod-asr-jobs/{$v}.json"));
     $first = $result->stage_history[0]->at ?? null;
     asr_log([
-        'v' => $v, 'history' => $info->history ?? false, 'status' => $result->status, 'at' => time(),
+        'v' => $v, 'history' => $info->history ?? false, 'live_lane' => $info->live_lane ?? false, 'status' => $result->status, 'at' => time(),
         'submitted_at' => $info->submitted_at ?? null,
         'queued_s' => ($first && isset($result->created_at)) ? $first - $result->created_at : null,
         'proc_s' => ($first && isset($result->updated_at)) ? $result->updated_at - $first : null,
@@ -297,13 +322,16 @@ usort($fulls, $by_num_desc);
 $slots = max(0, 3 - count($pending));
 $to_submit = array_slice(array_merge($clips, $fulls), 0, $slots);
 $history_submit = [];
+$live_lane_submit = [];
 if ($history and count($to_submit) < $slots) {
     usort($history, $by_num_desc);
     [$cap, $why] = history_cap();
     $history_pending = 0;
+    $live_lane_pending = 0;
     foreach ($pending as $pv => $_) {
         $info = json_decode(@file_get_contents($ivod_dir . "/ivod-asr-jobs/{$pv}.json"));
-        if ($info->history ?? false) $history_pending++;
+        if ($info->live_lane ?? false) $live_lane_pending++;
+        elseif ($info->history ?? false) $history_pending++;
     }
     $n = min($slots - count($to_submit), max(0, $cap - $history_pending));
     $history_submit = array_slice($history, 0, $n);
@@ -311,6 +339,15 @@ if ($history and count($to_submit) < $slots) {
         error_log("歷史 wav " . count($history) . " 支等待中：{$why}");
     }
     $to_submit = array_merge($to_submit, $history_submit);
+    // 借道 live 線：一般線之外再 1 支（cap 為 0 表示被拒太多次，一起停）
+    $rest = array_slice($history, count($history_submit));
+    if ($rest and $cap > 0 and $live_lane_pending == 0 and count($to_submit) < $slots) {
+        [$free, $lane_why] = live_lane_free();
+        if ($free) {
+            $live_lane_submit = [$rest[0]];
+            $to_submit[] = $rest[0];
+        }
+    }
 }
 
 $new_jobs = [];
@@ -323,10 +360,10 @@ foreach ($to_submit as $v) {
         continue;
     }
 
-    $job = asr_submit($wav_name);
+    $job = asr_submit($wav_name, in_array($v, $live_lane_submit));
     if (empty($job->job_id)) {
         error_log("submit failed for {$v}: " . json_encode($job));
-        asr_log(['v' => $v, 'history' => in_array($v, $history_submit), 'status' => 'submit_fail', 'code' => $job->http_code ?? null, 'at' => time()]);
+        asr_log(['v' => $v, 'history' => in_array($v, $history_submit) || in_array($v, $live_lane_submit), 'live_lane' => in_array($v, $live_lane_submit), 'status' => 'submit_fail', 'code' => $job->http_code ?? null, 'at' => time()]);
         @unlink($asr_path);
         continue;
     }
@@ -335,10 +372,11 @@ foreach ($to_submit as $v) {
         'job_id' => $job->job_id,
         'v' => $v,
         'submitted_at' => time(),
-        'history' => in_array($v, $history_submit),
+        'history' => in_array($v, $history_submit) || in_array($v, $live_lane_submit),
+        'live_lane' => in_array($v, $live_lane_submit),
     ]));
     $new_jobs[$v] = $job->job_id;
-    error_log("submitted {$v}: {$job->job_id}");
+    error_log("submitted {$v}: {$job->job_id}" . (in_array($v, $live_lane_submit) ? '（借道 live 線）' : ''));
 }
 
 // ──────────────────────────────────────────────
