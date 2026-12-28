@@ -60,10 +60,11 @@ function asr_submit($wav_name) {
 // 歷史 IVOD 補 AI 逐字稿（2026-12-25 Ronny 決定、infra 同意）
 // 歷史 wav（影片日期 180 天以前，由 backfill-video.py 從畫面分析下載的 mp4 抽出）：
 //   - 2026-12-28 起全天都送（Ronny 取消 4090 的時段限制；原本只在放假日送）
-//   - 新 IVOD 一律優先，在途總數照舊最多 3 個，其中歷史最多 2 個（2026-12-25 infra：ccdata 假日也送議會歷史錄影，固定 1 個）；
-//     ocr-images.py 在跑時歷史最多 1 個（讓 OCR、ccdata 的 ASR 有空間）
-//   - 最近 1 小時內結束的 job（最多看 10 個）排隊時間中位數超過 60 秒，或 30 分鐘內送件被拒（429 等）2 次以上，就先不送歷史
-//     （2026-12-27 起只看 1 小時內的：原本不限時間，12-26 凌晨最後幾個歷史 job 排隊較久，之後不送就沒有新 job 更新中位數，週末整天卡住）
+//   - 新 IVOD 一律優先，在途總數最多 3 個，其中歷史最多 1 個（2026-12-28 infra：asr-tool 一般工作一次只跑 1 支，
+//     歷史送 2 支不會變快，只會讓 ccdata 的歷史件多排一支；歷史 1＋總共 3 一般槽就不會閒著）
+//   - 30 分鐘內送件被拒（429 等）2 次以上，就先不送歷史
+//     （2026-12-28 拿掉「最近 1 小時排隊中位數超過 60 秒就不送」：排隊多半是排在自己送的工作後面，會被自己觸發，
+//      12-28 15:12 起因此停送；之前 12-26 也因為這條週末整天卡住）
 // 每個 job 結束記一行到 ivod-asr-log.jsonl（排隊／處理秒數、音訊長度、是否歷史），每天的回報從這裡算
 // ──────────────────────────────────────────────
 
@@ -94,19 +95,12 @@ function history_cap() {
         }
         fclose($fp);
     }
-    $q = [];
     $rejects = 0;
     foreach ($rows as $r) {
-        if (isset($r->queued_s) && ($r->at ?? 0) > time() - 3600) $q[] = $r->queued_s;
         if (($r->status ?? '') === 'submit_fail' && $r->at > time() - 1800) $rejects++;
     }
-    $q = array_slice($q, -10);
-    sort($q);
-    if (count($q) >= 3 && $q[intdiv(count($q), 2)] > 60) return [0, '排隊中位數 ' . $q[intdiv(count($q), 2)] . ' 秒'];
     if ($rejects >= 2) return [0, "30 分鐘內送件被拒 {$rejects} 次"];
-    exec('pgrep -f "[o]cr-images.py"', $out);
-    if ($out) return [1, 'OCR 在跑'];
-    return [2, ''];
+    return [1, ''];
 }
 
 // pipeline 結果轉成向下相容的舊格式（同時保留 pipeline 原始結果）
