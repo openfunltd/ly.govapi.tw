@@ -7,7 +7,7 @@ $transnumber = function($s) {
     $s = str_replace('院', '', $s);
     $s = str_replace(' ', '', $s);
     // 頁次前面多打的括號，例：1034401「（頁次：(３８３－４９４）」
-    $s = ltrim($s, '(（');
+    $s = preg_replace('#^[(（]+#u', '', $s);   // 不能用 ltrim：它逐 byte 比對，會把全形數字開頭的 byte 一起砍掉
     //全形數字轉半形
     $s = str_replace('０', '0', $s);
     $s = str_replace('１', '1', $s);
