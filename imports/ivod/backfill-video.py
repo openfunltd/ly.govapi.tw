@@ -13,6 +13,8 @@
     還沒有 AI 逐字稿（ivod-transcript/{id}.json 沒有 whisperx）的排前面，同一組裡新的先
   - 已分析／已下載／失敗 3 次的跳過，所以中斷了下一輪會從沒補到的接著補，不另記進度
   - video-cache 待分析超過 --max-gb、全站降速中：這一輪直接結束，下一輪再看（不在 cron 裡空等）
+  - 待 ASR 的歷史影片（wav/ 裡的 wav＋已分析、等抽 wav 的 mp4）超過 40 支就不下載，降到 30 支以下再繼續；
+    還有待 ASR 的、卻 24 小時沒有任何歷史影片做完 ASR，就以結束碼 1 結束（cron 錯誤會送 Slack），一天最多一次（見 backlog()）
   - 單支影片的問題不擋整條佇列：播放頁顯示「不存在的網頁」（影片下架）直接記失敗 3 次永久跳過，
     播放頁／清單格式不對（找不到 m3u8、chunklist）記失敗 1 次，都接著下載下一支
   - 下載失敗（IVOD 回錯誤或逾時）就停這一輪並退避：10 分鐘、30 分鐘、1.5 小時…最多 6 小時，成功一支就歸零
@@ -143,14 +145,65 @@ def has_ai_transcript(vid):
 QUEUE_ORDER = 'no-ai-first'
 
 # 歷史 IVOD 補 AI 逐字稿（2026-12-25 Ronny 決定、infra 同意）：還沒有 AI 逐字稿的影片下載完，從 mp4 抽 wav 放 wav/，
-# whisper-transcript.php 只在放假日把這些歷史 wav 送 asr-tool（見那邊的說明），做完就刪 wav。不另外向立法院下載。
-# 歷史 wav 總量上限 20GB（infra），超過就先不抽；抽 wav 用 nice 19＋ionice -c3，load1 > 25 或全站降速時暫停，降到 20 以下再繼續
+# whisper-transcript.php 把這些歷史 wav 送 asr-tool（2026-12-28 起全天，見那邊的說明），做完就刪 wav。不另外向立法院下載。
+# 歷史 wav 總量超過 WAV_MAX_GB 就先不抽；抽 wav 用 nice 19＋ionice -c3，load1 > 25 或全站降速時暫停，降到 20 以下再繼續
 WAV_DIR = os.path.join(HERE, 'wav')
 WAV_MAX_GB = 60   # 暫存在 /srv/scratch-20t/lyapi-ivod，infra 給 video-cache 100、wav 60、wav-cache 20GB
 
 
 def wav_gb():
     return sum(os.path.getsize(p) for p in glob.glob(os.path.join(WAV_DIR, '*.wav'))) / 1e9
+
+
+# 下載的煞車看「待 ASR 的歷史影片」支數，不等空間快滿才停（2026-12-28 Ronny）：
+# 之前 ASR 停了一天，wav 堆到 60GB、mp4 等抽 wav 不能刪，video-cache＋wav 碰到 quota 200GB 的 80% 告警。
+# 一支 wav 約 0.5GB，40 支約 20GB，ASR 順的時候一小時能做好幾支，夠它消化幾個小時
+BACKLOG_STOP = 40      # 超過就不下載
+BACKLOG_RESUME = 30    # 降到這裡以下才再下載（中間留落差，免得在門檻上開開停停）
+STALL_HOURS = 24       # 有待 ASR 的、卻這麼久沒有歷史影片做完 ASR 就告警
+ASR_LOG = os.path.join(HERE, 'ivod-asr-log.jsonl')
+
+
+def needs_wav(vid):
+    """video-cache 裡這支 mp4 是不是還在等抽 wav 給歷史 ASR"""
+    return not (has_ai_transcript(vid) or os.path.exists(os.path.join(WAV_DIR, f'full-{vid}.wav'))
+                or os.path.exists(os.path.join(HERE, 'ivod-asr-jobs', f'full-{vid}.json')))
+
+
+def last_history_done():
+    """ivod-asr-log.jsonl（whisper-transcript.php 寫的）最後一支歷史影片做完 ASR 的時間；沒有就 0"""
+    if not os.path.exists(ASR_LOG):
+        return 0
+    with open(ASR_LOG, 'rb') as fh:
+        fh.seek(max(0, os.path.getsize(ASR_LOG) - 500000))
+        last = 0
+        for line in fh:
+            try:
+                r = json.loads(line)
+            except ValueError:
+                continue
+            if r.get('history') and r.get('status') == 'done':
+                last = max(last, r.get('at', 0))
+    return last
+
+
+def backlog(st):
+    """回傳 (可以下載嗎, 狀態)。待 ASR 支數超過 BACKLOG_STOP 停、低於 BACKLOG_RESUME 恢復（狀態記在 backfill-video-state.json）；
+    有待 ASR 的、卻 STALL_HOURS 小時沒有歷史影片做完 ASR，回傳的狀態帶 stall 訊息"""
+    wavs = len(glob.glob(os.path.join(WAV_DIR, 'full-*.wav')))
+    mp4s = sum(1 for f in glob.glob(os.path.join(VDIR, '*.mp4'))
+               if os.path.exists(os.path.join(FDIR, os.path.basename(f)[:-4], 'result.json')) and needs_wav(os.path.basename(f)[:-4]))
+    n = wavs + mp4s
+    paused = n > BACKLOG_STOP or (st.get('backlog_paused') and n >= BACKLOG_RESUME)
+    if paused != bool(st.get('backlog_paused')):
+        st = state(backlog_paused=paused)
+    stall = None
+    last = last_history_done()
+    if wavs and time.time() - last > STALL_HOURS * 3600:
+        when = time.strftime('%m-%d %H:%M', time.localtime(last)) if last else '沒有紀錄'
+        stall = (f'歷史 ASR 卡住：wav {wavs} 支待 ASR，超過 {STALL_HOURS} 小時沒有歷史影片做完（最後一支 {when}）；'
+                 f'不送歷史的原因看 whisper-transcript.php 的「歷史 wav … 等待中」log')
+    return not paused, {'n': n, 'wavs': wavs, 'mp4s': mp4s, 'stall': stall, 'st': st}
 
 
 def extract_wav(vid, deadline):
@@ -276,6 +329,16 @@ def run_continue(a):
         if time.time() > deadline:
             break
         extract_wav(os.path.basename(f)[:-4], deadline)
+    ok, b = backlog(st)
+    st = b['st']
+    if b['stall'] and st.get('stall_alerted') != time.strftime('%F'):
+        st = state(stall_alerted=time.strftime('%F'))
+        print(b['stall'], file=sys.stderr, flush=True)
+        return 1                       # 結束碼 1 → cron 錯誤 → post-error-to-slack.php 送 Slack，一天一次
+    if not ok:
+        print(f'歷史 ASR 待消化 {b["n"]} 支（wav {b["wavs"]}、等抽 wav 的 mp4 {b["mp4s"]}），'
+              f'降到 {BACKLOG_RESUME} 支以下再下載', file=sys.stderr, flush=True)
+        return 0
     for vid in queue(a.until):
         if os.path.exists(os.path.join(FDIR, vid, 'result.json')) or os.path.exists(os.path.join(VDIR, f'{vid}.mp4')):
             continue
