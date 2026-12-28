@@ -14,13 +14,19 @@
   - 每頁前檢查降速旗標、load1（> 25 暫停、< 20 繼續）
 - 進度：gazette-ocr/_progress.json（冊數、頁數、每頁平均秒數），log 印到 stderr
 
-使用：cron/1hr/gazette-ocr-scan.php 每小時跑一輪，每輪最多 max_minutes 分鐘（預設 150；run.php 對 1hr 的作業超過 3 小時會砍掉）
+使用：cron/1hr/gazette-ocr-scan.php、gazette-ocr-scan-2.php 每小時各啟動一次，輪流交接、不留空檔（2026-12-28 Ronny）：
+  - 同時只有一支在做（OUT_DIR/.ocr-scan.lock 檔案鎖）。新的一支啟動時，舊的跑不到 HANDOFF_AFTER（2 小時）就直接結束；
+    跑滿了就留交接記號（.ocr-scan.handoff），舊的做完手上那頁、存好進度就結束，新的拿到鎖後從下一頁接著做
+  - 要兩個 cron 檔：run.php 看到同一個 cron 檔還在跑就不啟動，只有一個檔的話新的一支永遠起不來；兩個檔輪流，每支最多跑 2 小時多
+  - run.php 對 1hr 的作業超過 3 小時會砍掉；萬一沒人來交接，跑滿 max_minutes（預設 170）也自己結束
+  - 改了程式，最晚 2 小時換下一支時生效
   python3 ocr-scan.py
   limit=3 python3 ocr-scan.py     # 只做 3 冊
   only=0880101 python3 ocr-scan.py
 """
 import concurrent.futures
 import datetime
+import fcntl
 import glob
 import gzip
 import json
@@ -41,7 +47,49 @@ OUT_DIR = '/srv/data-20t-1/seagate-4t/lydata/gazette-ocr'
 API = 'https://paddleocr.api.openfun.app/'
 MODEL = 'v6-medium'
 MAX_VOL = 89
-DEADLINE = time.time() + 60 * float(os.getenv('max_minutes') or 150)
+DEADLINE = time.time() + 60 * float(os.getenv('max_minutes') or 170)
+HANDOFF_AFTER = 115 * 60     # 舊的一支跑滿這麼久就交接（cron 每小時一次，留 5 分鐘誤差＝跑滿 2 小時的那次 cron 交接）
+LOCK = os.path.join(OUT_DIR, '.ocr-scan.lock')
+HANDOFF = os.path.join(OUT_DIR, '.ocr-scan.handoff')
+OWNER = os.path.join(OUT_DIR, '.ocr-scan.owner')    # 目前在做的那支：pid 與啟動時間
+
+
+def take_over():
+    """拿到鎖回傳鎖檔；舊的一支還不用交接回傳 None"""
+    lk = open(LOCK, 'a')
+    try:
+        fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        try:
+            owner = json.load(open(OWNER))
+        except (OSError, ValueError):
+            owner = {'started': 0, 'pid': '?'}
+        if time.time() - owner['started'] < HANDOFF_AFTER:
+            return None
+        log(f'請 pid {owner["pid"]} 交接（已跑 {(time.time() - owner["started"]) / 60:.0f} 分鐘）')
+        open(HANDOFF, 'w').close()
+        t = time.time()
+        while True:          # 舊的做完手上那頁就放開鎖；最多等 15 分鐘（429 退避時會等比較久）
+            try:
+                fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.time() - t > 900:
+                    log('等 15 分鐘舊的還沒交接，這次不做')
+                    return None
+                time.sleep(2)
+        log(f'接手（等了 {time.time() - t:.0f} 秒）')
+    if os.path.exists(HANDOFF):
+        os.remove(HANDOFF)
+    with open(OWNER + '.tmp', 'w') as f:
+        json.dump({'pid': os.getpid(), 'started': time.time()}, f)
+    os.replace(OWNER + '.tmp', OWNER)
+    return lk
+
+
+def stop_now():
+    """本輪時間到，或下一支來交接"""
+    return time.time() > DEADLINE or os.path.exists(HANDOFF)
 
 
 def log(msg):
@@ -96,7 +144,7 @@ def wait_turn(slot):
     """第 slot 條（0 起算）可以送時回傳 True；時段外回傳 False；這時段用不到這一條回傳 None（交給其他條做完這冊）"""
     paused = None
     while True:
-        if time.time() > DEADLINE:
+        if stop_now():
             return False
         n = allowed()
         if n == 0:
@@ -278,6 +326,9 @@ def main():
     if slots_now() == 0:
         return
     os.makedirs(OUT_DIR, exist_ok=True)
+    lk = take_over()
+    if not lk:
+        return
     limit = int(os.getenv('limit') or 0)
     key = api_key()
     session = requests.Session()
@@ -287,7 +338,7 @@ def main():
         if not is_scan(path):
             continue
         if not do_book(session, key, gid, path):
-            log('時段結束或本輪時間到')
+            log('交接給下一支' if os.path.exists(HANDOFF) else '本輪時間到')
             return
         n += 1
         if limit and n >= limit:
