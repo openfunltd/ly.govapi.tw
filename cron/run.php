@@ -70,6 +70,18 @@ posix_setsid();
 $pid = getmypid();
 file_put_contents($pid_file, $pid);
 
+// 讀寫量：子程序被回收後，/proc/self/io 會把它們的量加進來，所以結束減開始就是這一輪（含底下所有被等待結束的子程序）的總量。
+// 背景脫離（setsid nohup）的程式不會算進來。rchar/wchar 含快取命中與網路（ES）；read_bytes/write_bytes 是實際到碟的量，ZFS 上不準
+function proc_io() {
+    $io = [];
+    foreach (@file('/proc/self/io') ?: [] as $line) {
+        [$k, $v] = array_map('trim', explode(':', $line));
+        $io[$k] = intval($v);
+    }
+    return $io;
+}
+$io_start = proc_io();
+
 if (!is_executable($cmd)) {
     $cmd = "/usr/bin/env php $cmd";
 }
@@ -91,6 +103,12 @@ if (is_resource($proc)) {
 }
 
 $delta = microtime(true) - $start;
+$io = [];
+foreach (proc_io() as $k => $v) {
+    if (in_array($k, ['rchar', 'wchar', 'syscr', 'syscw', 'read_bytes', 'write_bytes'])) {
+        $io[$k] = $v - ($io_start[$k] ?? 0);
+    }
+}
 
 $data = [
     'id' => "{$cmd_id}-{$start}",
@@ -105,6 +123,7 @@ $data = [
     ],
     'pid' => $pid,
     'code' => $ret,
+    'io' => $io,
 ];
 
 Elastic::dbBulkInsert('logs-cron-' . date('Y'), null, $data);
