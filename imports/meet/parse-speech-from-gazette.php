@@ -6,6 +6,8 @@ $transnumber = function($s) {
     $s = str_replace('委', '', $s);
     $s = str_replace('院', '', $s);
     $s = str_replace(' ', '', $s);
+    // 頁次前面多打的括號，例：1034401「（頁次：(３８３－４９４）」
+    $s = ltrim($s, '(（');
     //全形數字轉半形
     $s = str_replace('０', '0', $s);
     $s = str_replace('１', '1', $s);
@@ -164,9 +166,19 @@ for ($y = $start; $y >= 2012; $y --) {
                 error_log("找不到 {$speech->meet_name}");
                 continue;
             }
+            if (intval($meet_obj->term) < 8) {
+                // 第 7 屆的會議還沒進 ES（1010101 有第 7 屆最後的臨時會），等第 7 屆匯入再一起接
+                continue;
+            }
             unset($speech->line);
             error_log($txtfile);
-            $speech->speakers = GazetteParser::parsePeople($speech->speakers, $meet_obj->term);
+            try {
+                $speech->speakers = GazetteParser::parsePeople($speech->speakers, $meet_obj->term);
+            } catch (Exception $e) {
+                // 發言者名單認不出（名字沒有空格分開黏成一串、把「本期發言紀錄索引」當人名…），略過這一筆，不要整支停掉
+                error_log("發言者認不出，略過 {$txtfile} {$speech->meet_name}: " . $e->getMessage());
+                continue;
+            }
             $speech->meet_id = $meet_obj->id;
 
             $speech->gazette_id = basename($txtfile, '.txt');
@@ -175,22 +187,16 @@ for ($y = $start; $y >= 2012; $y --) {
                     $speech->page_start = $transnumber($matches[2]);
                     $speech->page_end = $transnumber($matches[3]);
                 } catch (Exception $e) {
-                    print_r($speech);
-                    throw $e;
+                    error_log("頁次格式不對，略過 {$txtfile} {$speech->meet_name}: " . $e->getMessage());
+                    continue;
                 }
             } else if (preg_match('#(.*)（頁次：([^－]*)）$#us', $speech->content, $matches)) {
                 $speech->page_start = $transnumber($matches[2]);
                 $speech->page_end = $transnumber($matches[2]);
             } else {
-                print_r($speech);
-                try {
-                    throw new Exception("找不到頁次 {$speech->content}");
-                } catch (Exception $e) {
-                    if ($y < 2016) {
-                        error_log($e->getMessage());
-                        exit;
-                    }
-                }
+                // 抓不到頁次（「附錄」、少了左括號、索引換行斷錯…）照 2016 年以後的作法記一筆、不連議程。
+                // 原本 2016 年以前遇到就整支結束，從今年往回跑時卡在 2014 年，2012～2014（第 8 屆第 1～6 會期）一直沒接上
+                error_log("找不到頁次 {$txtfile} {$speech->content}");
             }
             $agenda_id = "{$speech->gazette_id}_{$speech->page_start}_{$speech->page_end}";
             $hit_agenda = $agendas[$agenda_id] ?? $match_by_page($speech, $agendas);
