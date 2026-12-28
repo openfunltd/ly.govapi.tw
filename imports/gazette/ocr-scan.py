@@ -8,11 +8,10 @@
 - 結果：lydata/gazette-ocr/{公報編號}.jsonl.gz，每行一頁
   {"page": 0 起算, "w", "h", "score": 文字框信心平均, "items": [{"box", "text", "score"}]}
   做到一半的冊先寫 {公報編號}.partial.jsonl，中斷後從下一頁接著做
-- 時段與連線（infra 2026-12-26）：
-  - 只在平日 19:00～08:00、週六日、國定假日（imports/ivod/office-calendar.json）跑，時段外結束程式
-  - 跟 ocr-images.py 合計 lyapi 19～22 點 1 條、22～08 點與放假日 2 條；ocr-images.py 在跑就等它
+- 時段與連線：
+  - 2026-12-28 起全天跑（Ronny 取消 4090 的時段限制）；連線數預設 1 條（max_slots），ocr-images.py 在跑就等它
   - 最近 20 頁的請求時間中位數超過 60 秒（佇列塞住）就降成 1 條
-  - 每頁前檢查降速旗標、load1（> 25 暫停、< 20 繼續）、io full avg60（> 20 暫停）
+  - 每頁前檢查降速旗標、load1（> 25 暫停、< 20 繼續）
 - 進度：gazette-ocr/_progress.json（冊數、頁數、每頁平均秒數），log 印到 stderr
 
 使用：cron/1hr/gazette-ocr-scan.php 每小時跑一輪，每輪最多 max_minutes 分鐘（預設 150；run.php 對 1hr 的作業超過 3 小時會砍掉）
@@ -39,7 +38,6 @@ import requests
 DIR = os.path.dirname(os.path.abspath(__file__))
 PDF_DIR = os.path.join(DIR, 'gazette-pdf')
 OUT_DIR = '/srv/data-20t-1/seagate-4t/lydata/gazette-ocr'
-CAL = os.path.join(DIR, '..', 'ivod', 'office-calendar.json')
 API = 'https://paddleocr.api.openfun.app/'
 MODEL = 'v6-medium'
 MAX_VOL = 89
@@ -55,29 +53,10 @@ def api_key():
                                     + '"; echo getenv("OPENFUN_API_KEY");']).decode().strip()
 
 
-CALENDAR = json.load(open(CAL))['days']
-
-
-def is_off_day(d):
-    c = CALENDAR.get(d.strftime('%Y-%m-%d'))
-    return c['off'] if c else d.weekday() >= 5
-
-
-def busy_hours():
-    """平日 09～19 才看 io full（infra 2026-12-27）：io full 是全機指標，瓶頸在 data-20t-1（sdb）上很多短命程式的小隨機讀取，
-    整冊 OCR 幾乎不碰磁碟，停下來也不會讓 IO 變好；週末、夜間不看，load1 與降速旗標照舊遵守"""
-    now = datetime.datetime.now()
-    return not is_off_day(now) and 9 <= now.hour < 19
-
-
 def slots_now():
-    """這個時間 lyapi 可用的 paddleocr 連線數（跟 ocr-images.py 合計）；0 表示時段外"""
-    now = datetime.datetime.now()
-    if is_off_day(now) or now.hour < 8 or now.hour >= 22:
-        return 2
-    if now.hour >= 19:
-        return 1
-    return 0
+    """lyapi 可用的 paddleocr 連線數上限（實際再受 max_slots 限制）。
+    2026-12-28 起全天都是 2（Ronny 取消 4090 的時段限制；實驗：OCR 1 條跟直播 ASR 同時跑，直播延遲 p95 14.2→14.3 秒）"""
+    return 2
 
 
 def other_ocr_running():
@@ -88,16 +67,6 @@ def other_ocr_running():
         except OSError:
             pass
     return False
-
-
-def io_full_avg60():
-    try:
-        for line in open('/proc/pressure/io'):
-            if line.startswith('full'):
-                return float(re.search(r'avg60=([\d.]+)', line).group(1))
-    except OSError:
-        pass
-    return 0.0
 
 
 recent = []          # 最近 20 頁的請求秒數
@@ -140,13 +109,10 @@ def wait_turn(slot):
         else:
             with gate_lock:
                 load = os.getloadavg()[0]
-                io = io_full_avg60()
                 if os.path.exists('/srv/config/slowdown'):
                     why = '降速中'
                 elif load > (20 if paused else 25):
                     why = f'load1 {load:.1f}'
-                elif io > 20 and busy_hours():
-                    why = f'io full avg60 {io:.1f}'
         if not why:
             if paused:
                 log(f'第 {slot + 1} 條繼續')

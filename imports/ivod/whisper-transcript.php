@@ -58,9 +58,8 @@ function asr_submit($wav_name) {
 
 // ──────────────────────────────────────────────
 // 歷史 IVOD 補 AI 逐字稿（2026-12-25 Ronny 決定、infra 同意）
-// 歷史 wav（影片日期 180 天以前，由 backfill-video.py 從畫面分析下載的 mp4 抽出）只在放假日送：
-//   - 放假日看 office-calendar.json（人事行政總處辦公日曆表，補班日算上班日），清單外的日期用週六日判斷
-//   - 隔天要上班的話 23:00 以後不送新的歷史 job
+// 歷史 wav（影片日期 180 天以前，由 backfill-video.py 從畫面分析下載的 mp4 抽出）：
+//   - 2026-12-28 起全天都送（Ronny 取消 4090 的時段限制；原本只在放假日送）
 //   - 新 IVOD 一律優先，在途總數照舊最多 3 個，其中歷史最多 2 個（2026-12-25 infra：ccdata 假日也送議會歷史錄影，固定 1 個）；
 //     ocr-images.py 在跑時歷史最多 1 個（讓 OCR、ccdata 的 ASR 有空間）
 //   - 最近 1 小時內結束的 job（最多看 10 個）排隊時間中位數超過 60 秒，或 30 分鐘內送件被拒（429 等）2 次以上，就先不送歷史
@@ -75,22 +74,6 @@ function asr_log($row) {
     file_put_contents($asr_log, json_encode($row, JSON_UNESCAPED_UNICODE) . "\n", FILE_APPEND | LOCK_EX);
 }
 
-function is_off_day($ts) {
-    static $cal = null;
-    if ($cal === null) {
-        $cal = json_decode(@file_get_contents(__DIR__ . '/office-calendar.json'), true)['days'] ?? [];
-    }
-    $d = date('Y-m-d', $ts);
-    if (isset($cal[$d])) return $cal[$d]['off'];
-    return date('N', $ts) >= 6;
-}
-
-function history_window() {
-    if (!is_off_day(time())) return false;
-    if (intval(date('G')) >= 23 && !is_off_day(time() + 86400)) return false;
-    return true;
-}
-
 function is_history_ivod($v) {
     global $ivod_dir;
     $f = $ivod_dir . "/ivod-data/{$v}.json";
@@ -102,7 +85,6 @@ function is_history_ivod($v) {
 // 歷史 job 能不能送：回傳 [上限, 原因]
 function history_cap() {
     global $asr_log;
-    if (!history_window()) return [0, '非放假日'];
     $rows = [];
     if (file_exists($asr_log)) {
         $fp = fopen($asr_log, 'r');
@@ -331,7 +313,7 @@ if ($history and count($to_submit) < $slots) {
     }
     $n = min($slots - count($to_submit), max(0, $cap - $history_pending));
     $history_submit = array_slice($history, 0, $n);
-    if (!$history_submit and $why and $why !== '非放假日') {
+    if (!$history_submit and $why) {
         error_log("歷史 wav " . count($history) . " 支等待中：{$why}");
     }
     $to_submit = array_merge($to_submit, $history_submit);

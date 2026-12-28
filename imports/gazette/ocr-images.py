@@ -10,7 +10,7 @@ OCR 沒有人工校對，API 與 skill.md 都要標明。
 
 2026-12-24 試跑 20 張：POST / 每張約 2.2 秒（冷啟動 17 秒）、平均信心 0.97；/structure 每張 2.6 秒但表格欄位錯位，不用。
 
-執行條件（infra 2026-12-24）：每張送出前看 /srv/config/slowdown 與 load1（> 25 暫停、< 20 繼續）；平日 09–15 停；
+執行條件（infra 2026-12-24）：每張送出前看 /srv/config/slowdown 與 load1（> 25 暫停、< 20 繼續）（平日 09–15 停的規則 2026-12-28 取消）；
 429（asr-tool 優先）照 Retry-After 等，記錄次數與等待秒數；每 5,000 張印一次統計。
 
   python3 ocr-images.py                # 全部沒做過的
@@ -109,7 +109,7 @@ def targets():
 
 
 class Gate:
-    """每張送出前：降速旗標、load1（> 25 暫停、< 20 繼續）、平日 09–15 停"""
+    """每張送出前：降速旗標、load1（> 25 暫停、< 20 繼續）"""
     lock = threading.Lock()
 
     @classmethod
@@ -118,12 +118,11 @@ class Gate:
             paused = False
             while True:
                 now = datetime.datetime.now()
-                day = now.weekday() < 5 and 9 <= now.hour < 15
                 load = os.getloadavg()[0]
-                if not (day or os.path.exists('/srv/config/slowdown') or load > (20 if paused else 25)):
+                if not (os.path.exists('/srv/config/slowdown') or load > (20 if paused else 25)):
                     break
                 if not paused:
-                    why = '平日 09–15' if day else f'load1 {load:.1f} 或降速中'
+                    why = f'load1 {load:.1f} 或降速中'
                     print(f'{now:%m-%d %H:%M:%S} {why}，暫停', file=sys.stderr, flush=True)
                 paused = True
                 time.sleep(60)
