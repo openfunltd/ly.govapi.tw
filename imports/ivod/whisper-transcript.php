@@ -110,21 +110,18 @@ function history_cap() {
 
 // 能不能借道 live 線：回傳 [可以嗎, 原因]。確定沒有直播才借：
 //   - 每天 08:15～09:30 不送：手上那支要在 08:29 直播轉錄啟動前跑完；09:30 以後靠下面兩條判斷有沒有直播
-//   - live-asr.php 在跑就不送（它一直跑到當天設定的結束時間，直播結束了也一樣）
-//   - 任何會議室 5 分鐘內有新的直播錄音（森林 ivod-最新實況，包括臨時加開的會議）就不送
-// 已經送出的那支不收回，只是不送下一支
+//   - live-asr.php 在跑就不送（cron/1min/live-asr-guard.php 有直播就啟動、30 分鐘沒錄音才停）
+//   - 任何會議室 5 分鐘內有新的直播錄音（包括臨時加開的會議）就不送
+// 已經送出的那支不收回，只是不送下一支。
+// 錄音狀態讀 live-asr-guard.php 每分鐘寫的 /tmp/lyapi-live-status.json，這裡不碰錄音目錄（auto-loop.sh 每秒跑一次，
+// 錄音目錄在忙碌的 sdb 上，2026-12-28 infra）；狀態檔超過 3 分鐘沒更新（guard 沒在跑）就當作可能有直播，不借
 function live_lane_free() {
     $hm = intval(date('Hi'));
     if ($hm >= 815 && $hm < 930) return [false, '08:15～09:30 讓給直播轉錄'];
-    exec('pgrep -f "^php live-asr.php"', $out);
-    if ($out) return [false, 'live-asr.php 在跑'];
-    $dir = '/srv/data-20t-1/user/open-forest/pure-tw.gov.ly.ivod-最新實況/' . date('Ymd');
-    foreach (glob($dir . '/*', GLOB_ONLYDIR) ?: [] as $room) {
-        if (@filemtime($room) > time() - 300) return [false, '會議室 ' . basename($room) . ' 在直播'];
-        foreach (glob($room . '/*.ts') ?: [] as $ts) {
-            if (@filemtime($ts) > time() - 300) return [false, '會議室 ' . basename($room) . ' 在直播'];
-        }
-    }
+    $st = json_decode(@file_get_contents('/tmp/lyapi-live-status.json'), true);
+    if (!$st or time() - $st['at'] > 180) return [false, '直播狀態檔太久沒更新'];
+    if ($st['live_asr_running']) return [false, 'live-asr.php 在跑'];
+    if (time() - $st['latest_recording'] < 300) return [false, '5 分鐘內有直播錄音'];
     return [true, ''];
 }
 

@@ -7,6 +7,7 @@
 //   - imports/ivod/live-asr.disabled 存在時不啟動（live-asr.php 自己也會看這個檔不送新件）
 // run.php 對 1min 的作業超過 1 小時會砍掉，所以 live-asr.php 不在這裡面跑：用 setsid 放到背景，這支只負責檢查、啟動、停止。
 // 停掉 live-asr.php 後，whisper-transcript.php 的歷史 ASR 就會借道 asr-tool 的 live 線（見那邊的 live_lane_free()），有直播時自動讓出來。
+// 每分鐘把直播狀態寫到 /tmp/lyapi-live-status.json，給 whisper-transcript.php 判斷能不能借道 live 線
 // log：imports/ivod/live-asr/{日期}/live-asr.log、live-asr-push.log；pid：imports/ivod/live-asr/live-asr.pid
 
 date_default_timezone_set('Asia/Taipei');   // 沒 include init.inc.php；CLI 預設 UTC，00:00～08:00 會找錯日期的目錄
@@ -19,14 +20,13 @@ const STOP_IF_IDLE = 1800;   // 30 分鐘沒有新錄音就停
 $lock = fopen('/tmp/lycron-live-asr-guard.lock', 'c');
 if (!flock($lock, LOCK_EX | LOCK_NB)) return;
 
-// 今天最新一段直播錄音的時間（會議室目錄或裡面的 .ts，取最新的）
+// 今天最新一段直播錄音的時間：只看各會議室目錄的修改時間（錄音每分鐘新增一個 .ts，目錄時間跟著更新，
+// 2026-12-28 比對 7 間會議室都跟最新的 .ts 一致），不列、不 stat 裡面的檔案（錄音目錄在忙碌的 sdb 上）。
+// 會議室目錄名是「會議室-場次」，其他目錄（例 totalspeech）不算
 function latest_recording($live_root) {
     $latest = 0;
     foreach (glob($live_root . '/*', GLOB_ONLYDIR) ?: [] as $room) {
-        $latest = max($latest, @filemtime($room) ?: 0);
-        foreach (glob($room . '/*.ts') ?: [] as $ts) {
-            $latest = max($latest, @filemtime($ts) ?: 0);
-        }
+        if (preg_match('/^\d+-\d+$/', basename($room))) $latest = max($latest, @filemtime($room) ?: 0);
     }
     return $latest;
 }
@@ -39,7 +39,8 @@ function alive($pid, $name) {
 $pids = json_decode(@file_get_contents($pid_file), true) ?: [];
 $php_alive = alive($pids['php'] ?? 0, 'live-asr.php');
 $push_alive = alive($pids['push'] ?? 0, 'live-asr-push.mjs');
-$idle = time() - latest_recording($live_root);
+$latest = latest_recording($live_root);
+$idle = time() - $latest;
 
 if (!$php_alive and $idle < START_IF_NEW and !file_exists("{$dir}/live-asr.disabled")) {
     $log_dir = "{$dir}/live-asr/" . date('Ymd');
@@ -60,3 +61,10 @@ if (!$php_alive and $idle < START_IF_NEW and !file_exists("{$dir}/live-asr.disab
     @unlink($pid_file);
     error_log(sprintf('停止 live-asr.php 與 push：%d 分鐘沒有新錄音', $idle / 60));
 }
+
+// 給 whisper-transcript.php 借道 live 線用的狀態（它每秒跑一次，不直接碰錄音目錄）
+// live-asr.php 是否在跑用 pgrep 看（手動啟動的也算，不只看這支記的 pid）
+file_put_contents('/tmp/lyapi-live-status.json.tmp', json_encode([
+    'at' => time(), 'latest_recording' => $latest, 'live_asr_running' => (bool)trim(shell_exec('pgrep -f "^php live-asr.php"') ?? ''),
+]));
+rename('/tmp/lyapi-live-status.json.tmp', '/tmp/lyapi-live-status.json');
