@@ -1,0 +1,62 @@
+<?php
+
+// IVOD 直播即時轉錄自動啟停（2026-12-28 Ronny）：每分鐘看森林 ivod-最新實況 今天的直播錄音
+//   - 任何會議室 3 分鐘內有新錄音、live-asr.php 沒在跑 → 在背景啟動 live-asr.php 與 live-asr-push.mjs
+//     （live-asr.php 會往回補 3 分鐘，開頭不漏；臨時加開的會議、週末開會也會自動接上）
+//   - 在跑、但所有會議室 30 分鐘沒有新錄音 → 兩支都停（中午休息會先停，下午開會再自動啟動）
+//   - imports/ivod/live-asr.disabled 存在時不啟動（live-asr.php 自己也會看這個檔不送新件）
+// run.php 對 1min 的作業超過 1 小時會砍掉，所以 live-asr.php 不在這裡面跑：用 setsid 放到背景，這支只負責檢查、啟動、停止。
+// 停掉 live-asr.php 後，whisper-transcript.php 的歷史 ASR 就會借道 asr-tool 的 live 線（見那邊的 live_lane_free()），有直播時自動讓出來。
+// log：imports/ivod/live-asr/{日期}/live-asr.log、live-asr-push.log；pid：imports/ivod/live-asr/live-asr.pid
+
+date_default_timezone_set('Asia/Taipei');   // 沒 include init.inc.php；CLI 預設 UTC，00:00～08:00 會找錯日期的目錄
+$dir = realpath(__DIR__ . '/../../imports/ivod');
+$live_root = '/srv/data-20t-1/user/open-forest/pure-tw.gov.ly.ivod-最新實況/' . date('Ymd');
+$pid_file = "{$dir}/live-asr/live-asr.pid";
+const START_IF_NEW = 180;    // 3 分鐘內有新錄音就啟動
+const STOP_IF_IDLE = 1800;   // 30 分鐘沒有新錄音就停
+
+$lock = fopen('/tmp/lycron-live-asr-guard.lock', 'c');
+if (!flock($lock, LOCK_EX | LOCK_NB)) return;
+
+// 今天最新一段直播錄音的時間（會議室目錄或裡面的 .ts，取最新的）
+function latest_recording($live_root) {
+    $latest = 0;
+    foreach (glob($live_root . '/*', GLOB_ONLYDIR) ?: [] as $room) {
+        $latest = max($latest, @filemtime($room) ?: 0);
+        foreach (glob($room . '/*.ts') ?: [] as $ts) {
+            $latest = max($latest, @filemtime($ts) ?: 0);
+        }
+    }
+    return $latest;
+}
+
+// pid 還活著、而且真的是那支程式（pid 可能被重用）
+function alive($pid, $name) {
+    return $pid and posix_kill($pid, 0) and strpos(@file_get_contents("/proc/{$pid}/cmdline") ?: '', $name) !== false;
+}
+
+$pids = json_decode(@file_get_contents($pid_file), true) ?: [];
+$php_alive = alive($pids['php'] ?? 0, 'live-asr.php');
+$push_alive = alive($pids['push'] ?? 0, 'live-asr-push.mjs');
+$idle = time() - latest_recording($live_root);
+
+if (!$php_alive and $idle < START_IF_NEW and !file_exists("{$dir}/live-asr.disabled")) {
+    $log_dir = "{$dir}/live-asr/" . date('Ymd');
+    @mkdir($log_dir, 0775, true);
+    $env = 'LIVE_ASR_STREAM=1 LIVE_ASR_ROOMS=8 LIVE_ASR_START_BACK=180 LIVE_ASR_STREAM_MAX=180 LIVE_ASR_BIG_MAX=180';
+    $start = fn($cmd, $log) => intval(shell_exec(sprintf('cd %s && setsid nohup %s >> %s 2>&1 < /dev/null & echo $!',
+        escapeshellarg($dir), $cmd, escapeshellarg($log))));
+    $pids['php'] = $start("env {$env} nice php live-asr.php", "{$log_dir}/live-asr.log");
+    if (!$push_alive) {
+        $pids['push'] = $start('node live-asr-push.mjs', "{$log_dir}/live-asr-push.log");
+    }
+    file_put_contents($pid_file, json_encode($pids));
+    error_log("啟動 live-asr.php（pid {$pids['php']}）、push（pid {$pids['push']}）：{$idle} 秒前有新錄音");
+} elseif (($php_alive or $push_alive) and $idle > STOP_IF_IDLE) {
+    foreach (['php', 'push'] as $k) {
+        if (alive($pids[$k] ?? 0, $k === 'php' ? 'live-asr.php' : 'live-asr-push.mjs')) posix_kill($pids[$k], SIGTERM);
+    }
+    @unlink($pid_file);
+    error_log(sprintf('停止 live-asr.php 與 push：%d 分鐘沒有新錄音', $idle / 60));
+}
