@@ -116,16 +116,18 @@ function history_cap() {
 // 錄音狀態讀 live-asr-guard.php 每分鐘寫的 /tmp/lyapi-live-status.json，這裡不碰錄音目錄（auto-loop.sh 每秒跑一次，
 // 錄音目錄在忙碌的 sdb 上，2026-12-28 infra）；狀態檔超過 3 分鐘沒更新（guard 沒在跑）就當作可能有直播，不借
 function live_lane_free() {
-    // 2026-12-29 暫停借道（Ronny 決定）：asr-tool 的 faster-whisper 一次把整段音訊轉成特徵，每小時音訊約 2～2.5GB RAM，
-    // 兩條線同時跑長錄音峰值疊加（12/28 晚上 38.5GB、swap 吃滿、12/29 08:03 load 28 觸發降速）。
-    // 等 asr-tool 改成分段算特徵、驗證後再拿掉這行
-    return [false, '暫停借道（記憶體峰值，等 asr-tool 改成分段算特徵）'];
     $hm = intval(date('Hi'));
     if ($hm >= 815 && $hm < 930) return [false, '08:15～09:30 讓給直播轉錄'];
     $st = json_decode(@file_get_contents('/tmp/lyapi-live-status.json'), true);
     if (!$st or time() - $st['at'] > 180) return [false, '直播狀態檔太久沒更新'];
     if ($st['live_asr_running']) return [false, 'live-asr.php 在跑'];
     if (time() - $st['latest_recording'] < 300) return [false, '5 分鐘內有直播錄音'];
+    // 主機可用記憶體低於 15GB 不借（infra 2026-12-29）：asr-tool 的 RSS 跟錄音長度成正比，兩條線同時跑長錄音最壞約 13～14GB。
+    // 12/28 舊版一次把整段音訊轉成特徵，峰值 38.5GB、swap 吃滿，暫停借道；11:47 重建改成分段算特徵後恢復。
+    // 只在要不要送出時判斷，已經送進 live 線的照常跑完
+    if (preg_match('/^MemAvailable:\s+(\d+) kB/m', (string)@file_get_contents('/proc/meminfo'), $mm) and $mm[1] < 15 * 1048576) {
+        return [false, sprintf('主機可用記憶體 %.1fGB 低於 15GB', $mm[1] / 1048576)];
+    }
     return [true, ''];
 }
 
