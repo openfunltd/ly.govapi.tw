@@ -95,8 +95,65 @@ function candidate_names($html, $name)
     return array_unique(array_map(fn($n) => strtr($n, OLD_COMMITTEE), $out));
 }
 
+// 第 7 屆委員會審查總預算案的會議（公報標題「X委員會審查98年度中央政府總預算案第1次會議」）另外編次，
+// 會議代碼是「委員會預算審查-{第一天}-{委員會代號}」，不能從名稱算（IVOD 名稱又常寫成「…第9次全體委員會議」，
+// 照一般規則會算成不存在的「委員會-7-2-35-9」）。改用委員會＋影片日期在 ES 的預算審查會議裡找
+function budget_meets()
+{
+    static $list = null;
+    if (is_null($list)) {
+        $list = [];
+        $o = Elastic::dbQuery('/{prefix}meet/_search', 'GET', json_encode([
+            'size' => 1000, 'query' => ['prefix' => ['meet_id.keyword' => '委員會預算審查-']],
+            '_source' => ['meet_id', 'term', 'sessionPeriod', 'committees', 'name'],
+        ]));
+        foreach ($o->hits->hits ?? [] as $h) {
+            $list[] = $h->_source;
+        }
+    }
+    return $list;
+}
+
+function find_budget_meet($html, $ivod)
+{
+    $name = preg_replace('#\s+#u', '', $ivod->{'會議名稱'});
+    // 名稱前段（「（事由：」之前）寫「審查N年度中央政府總預算」的才算；前段只寫委員會、沒寫會次的，事由裡寫了也算
+    // （「外交及國防委員會（事由：…外交及國防委員會審查101年度中央政府總預算案…）」）。
+    // 前段是一般的「第N次全體委員會議」、只是事由在審預算的，照一般規則
+    $head = preg_split('#[（(]事由#u', $name, 2)[0];
+    $budget = '#審查(中華民國)?\d+年度中央政府總預算#u';
+    if (strpos($name, '聯席') !== false
+        or !(preg_match($budget, $head) or (!preg_match('#第\d+次#u', $head) and preg_match($budget, $name)))) {
+        return null;
+    }
+    $comt = null;
+    if (preg_match('#([^第屆期院本，、：:）)]+)委員會審查#u', $name, $c)) {
+        $comt = strtr($c[1], OLD_COMMITTEE);
+    } elseif (preg_match('#<h3>主辦單位 ：([^<]*)委員會</h3>#u', $html, $h) and trim($h[1]) !== '全院') {
+        $comt = trim($h[1]);
+    }
+    try {
+        $code = $comt ? LYLib::getCommitteeId($comt) : null;
+    } catch (Exception $e) {
+        return null;
+    }
+    if (!$code) return null;
+    foreach (budget_meets() as $m) {
+        if (!in_array($code, (array)$m->committees)) continue;
+        $dates = meet_dates($m->meet_id);
+        if ($dates and $ivod->date >= min($dates) and $ivod->date <= max($dates)) {
+            return (object)['tmpMeeting' => null, 'title' => $m->name ?? null, 'term' => $m->term, 'type' => '委員會',
+                'sessionPeriod' => $m->sessionPeriod ?? null, 'sessionTimes' => null, 'committees' => (array)$m->committees, 'id' => $m->meet_id];
+        }
+    }
+    return null;
+}
+
 function find_meet($html, $ivod)
 {
+    if ($meet = find_budget_meet($html, $ivod)) {
+        return $meet;
+    }
     $names = candidate_names($html, $ivod->{'會議名稱'});
     foreach ($names as $n) {
         $filled = ($n === end($names) and strpos($n, '全體委員會議') !== false and strpos($ivod->{'會議名稱'}, $n) === false);   // 用主辦單位組的
