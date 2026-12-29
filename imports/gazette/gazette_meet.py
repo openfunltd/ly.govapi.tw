@@ -62,6 +62,16 @@ def norm(s):
     return re.sub(r'\s+', '', s).translate(FW)
 
 
+def head_norm(line):
+    """標題的寫法差異：第 6 屆有「第一次聯席會議」（國字會次）、「(秘密會議)」（半形括號）"""
+    def cn(m):
+        t = m[1]
+        n = CN[t] if len(t) == 1 else (10 + CN[t[1]] if t[0] == '十' else CN[t[0]] * 10 + (CN[t[2]] if len(t) == 3 else 0))
+        return f'第{n}次'
+    line = re.sub(r'第([一二三四五六七八九十]{1,3})次', cn, line)
+    return line.replace('(', '（').replace(')', '）')
+
+
 def committee_codes(names):
     # 「經濟、財政兩委員會」「內政委員會、經濟委員會」「經濟及交通四委員會」→ 代號；委員會名稱本身也有「及」，對不到才拆
     names = re.sub(r'[兩二三四五六七八2-9]?委員會?$', '', names)
@@ -110,6 +120,14 @@ def classify(term, sess, body):
         return '黨團協商', None, None, None
     if '談話' in body:
         return '其他會議', None, None, None   # 全院委員談話會：跟 ppg 時期一樣歸其他會議（2026-12-29 Ronny）
+    # 第 6 屆總預算分組審查：「審查95年度中央政府總預算案第11組第1次」「…附屬單位預算及綜計表（營業部分）第3組第1次聯席」，
+    # 標題沒有委員會，restore-meet-from-gazette.py 用主席和組別推委員會
+    # 有些標題寫了是哪幾個委員會聯席：「…第12組第1次會議（衛生環境及社會福利、預算及決算、內政及民族三委員會聯席）」
+    # 「國防、外交及僑務兩委員會聯席會議審查97年度中央政府總預算案第4組第3次」，就用標題的委員會
+    m = re.fullmatch(r'(?:(.+?)聯席會議)?審查.*?預算.*?第(\d+)組第(\d+)次(?:聯席)?(?:會議)?(?:[（(](.+?)聯席[）)])?', body)
+    if m:
+        named = m[4] or m[1]
+        return '委員會預算審查', None, int(m[3]), (committee_codes(named) if named else None)
     m = re.fullmatch(r'(.+?)委員會審查.*?預算.*?第(\d+)次', body)
     if m:
         codes = committee_codes(m[1])
@@ -146,10 +164,11 @@ def parse_book(path):
             line = re.sub(r'^[一二三四五六七八九十]+、(?=立法院第)', '', norm(raw))
             if not line.startswith('立法院第'):
                 continue
+            line = head_norm(line)
             # 標題太長斷成兩行：接下一行再試
             cand = [line]
             if i + 1 < len(lines):
-                cand.append(line + norm(lines[i + 1]))
+                cand.append(head_norm(line + norm(lines[i + 1])))
             for c in cand:
                 m = HEAD.match(c)
                 if m:

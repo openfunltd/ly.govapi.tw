@@ -23,6 +23,50 @@ import gazette_meet  # noqa: E402
 import gazette_toc  # noqa: E402
 
 
+def budget_group_committees(occ):
+    """第 6 屆總預算分組審查（「審查95年度中央政府總預算案第11組第1次會議」）標題沒有委員會，照審查機關推委員會（Ronny 2026-12-29）：
+    0. 標題寫了哪幾個委員會聯席（「…第12組第1次會議（衛生環境及社會福利、預算及決算、內政及民族三委員會聯席）」）就用標題的；
+    1. 主席是同一會期哪個委員會的主席（內文委員會紀錄的「主席」欄），聯席會議有好幾位主席就取聯集；
+    2. 主席對不到：用同一會期、同一類（總預算／附屬單位預算營業／非營業）、同一組其他場最常見的委員會；
+    3. 都沒有：總預算第 N 組照委員會順序是代號 N+14（第 1 組內政及民族 15 … 第 12 組衛生環境及社會福利 26，
+       第 6 屆第 2、4、6 會期主席推出來的都符合，審查機關也對得上：第 10 組司法院、法務部，第 11 組總統府）。
+    結果寫進 r['委員會代號']，r['預算分組'] 記類別和組別（同一天同一委員會可能開總預算和附屬單位預算兩種分組會議）"""
+    def names(c):
+        c = re.sub(r'：.*', '', c or '').strip('（）()')
+        return [re.sub(r'(召集)?委員', '', x) for x in re.split(r'[、，,]', c) if x]
+    chair = collections.defaultdict(collections.Counter)
+    for r in occ:
+        if r['位置'] == 'body' and r['種類'] == '委員會' and r.get('主席') and r['委員會代號']:
+            for n in names(r['主席']):
+                chair[(r['屆'], r['會期'], n)][r['委員會代號'][0]] += 1
+    groups = []
+    for r in occ:
+        if r['種類'] != '委員會預算審查':
+            continue
+        m = re.search(r'審查\d*年度(.*?)第(\d+)組第\d+次', r['title'])
+        if not m:
+            continue
+        kind = '附屬營業' if re.search(r'[（(]營', m[1]) else ('附屬非營業' if '非營' in m[1] else '總預算')
+        r['預算分組'] = f'{kind}第{m[2]}組'
+        if r['委員會代號']:   # 標題寫了哪幾個委員會聯席
+            continue
+        codes = set()
+        for n in names(r.get('主席')):
+            if chair.get((r['屆'], r['會期'], n)):
+                codes.add(chair[(r['屆'], r['會期'], n)].most_common(1)[0][0])
+        groups.append((r, (r['屆'], r['會期'], kind, int(m[2])), codes))
+    major = collections.defaultdict(collections.Counter)
+    for r, key, codes in groups:
+        for c in codes:
+            major[key][c] += 1
+    for r, key, codes in groups:
+        if not codes and major[key]:
+            codes = {major[key].most_common(1)[0][0]}
+        if not codes and key[2] == '總預算' and 1 <= key[3] <= 12:
+            codes = {key[3] + 14}
+        r['委員會代號'] = sorted(codes) or None
+
+
 def aggregate(R):
     """每個會議代碼一筆；回傳 (會議 dict, 統計文字)"""
     # 聯席會議的委員會順序：第一個是召集委員會，會次也是各召集委員會分開編，所以「內政、司法及法制第1次」和
@@ -182,12 +226,13 @@ def link(agendas, occ, meets):
         extra[code] = {'會議代碼': code, '種類': '公聽會', '屆': r['屆'], '會期': r['會期'], '委員會代號': comm,
                        '日期': r['日期'], '標題': [r['title']], '來源': [f"{r['gid']}:{r['page']}:body"]}
 
+    budget_group_committees(occ)
     # 第 7 屆第 1 會期委員會審查總預算的會議另外編次，沒有會議代碼：同樣用「種類-日期-委員會代號」
     for r in occ:
         if r['種類'] != '委員會預算審查' or r['位置'] != 'body' or not r.get('日期') or not r['委員會代號']:
             continue
         # 同一場的紀錄和議事錄標題寫法常不同（「總預算案」「總預算」、有沒有年度），用屆、會期、委員會、會次、日期判斷
-        key = ('預算', r['屆'], r['會期'], tuple(r['委員會代號']), r['會次'], r['日期'][0])
+        key = ('預算', r['屆'], r['會期'], tuple(r['委員會代號']), r['會次'], r['日期'][0], r.get('預算分組'))
         if key in hearings:
             extra[hearings[key]]['標題'].append(r['title'])
             extra[hearings[key]]['來源'].append(f"{r['gid']}:{r['page']}:body")
