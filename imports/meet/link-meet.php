@@ -37,6 +37,26 @@ while ($line = fgets($fp)) {
     $meet_map->{$meet_obj->id}->meet_data[] = $meet_data;
 }
 
+// 不在 42-meet.jsonl（開放資料 42＋PPG）的會議：開放資料缺第 8 屆早期很多場（第 1 會期只有 191 列、第 3 會期 0 列），
+// 這些會議 2024-10 從議事錄建進 ES，meet-data/ 有檔。照樣合併 meet-sub-data 寫回，公報發言紀錄等後來補的資料才接得上
+// （2026-12-29 第 8 屆公報發言紀錄回補時發現）。只處理 meet-data/ 已有的，不從 sub-data 新建會議
+foreach (glob(__DIR__ . '/meet-data/*.json') as $file) {
+    $meet_id = basename($file, '.json');
+    if (property_exists($meet_map, $meet_id) or !file_exists(__DIR__ . "/meet-sub-data/{$meet_id}.json")) {
+        continue;
+    }
+    $old = json_decode(file_get_contents($file));
+    // 欄位順序跟上面一樣；以前在清單裡、後來不在的會議保留原本的 meet_data（開會資料），不然 dates、ppg_data 會跟著消失
+    $meet = new StdClass;
+    foreach (['meet_id', 'meet_data', 'term', 'meet_type', 'committees', 'sessionPeriod', 'sessionTimes', 'title'] as $k) {
+        if ($k == 'meet_data' and !property_exists($old, 'meet_data')) {
+            continue;
+        }
+        $meet->{$k} = $old->{$k} ?? null;
+    }
+    $meet_map->{$meet_id} = $meet;
+}
+
 $diff_function = function($a, $b, $path = '.') use (&$diff_function) {
     $diff = [];
     if (is_scalar($a) and is_scalar($b)) {
@@ -166,7 +186,9 @@ while (count($ret->hits->hits)) {
 foreach ($meet_map as $meet_id => $meet_data) {
     $meet_data_file = __DIR__ . "/meet-data/{$meet_id}.json";
 
-    $meet_data = MeetParser::addPageData($meet_data, __DIR__);
+    if (property_exists($meet_data, 'meet_data')) {
+        $meet_data = MeetParser::addPageData($meet_data, __DIR__);
+    }
 
     $meet_sub_data_file = __DIR__ . "/meet-sub-data/{$meet_id}.json";
     if (file_exists($meet_sub_data_file)) {
