@@ -48,6 +48,43 @@ function needReimport($bill_data_path, $mtime)
     return false;
 }
 
+/**
+ * 議案的 [billType, proposalType]：清單有就用清單的；沒有就查 bill-list.jsonl.00.*（最新一份，第一次用到才讀）；
+ * 再沒有就從原本 bill-data 的議案類別、提案來源反查代碼
+ */
+function billTypeOf($billNo, $obj, $bill_data_path)
+{
+    static $full = null;
+    if (isset($obj->billType) and isset($obj->proposalType)) {
+        return [$obj->billType, $obj->proposalType];
+    }
+    if (is_null($full)) {
+        $full = [];
+        $files = glob(__DIR__ . '/../../cache/bill-list.jsonl.00.*[0-9]');
+        sort($files);
+        foreach ($files ? [end($files)] : [] as $f) {
+            $fp = fopen($f, 'r');
+            while ($line = fgets($fp)) {
+                $o = json_decode($line);
+                if (isset($o->id) and isset($o->billType)) {
+                    $full[$o->id] = [$o->billType, $o->proposalType ?? null];
+                }
+            }
+            fclose($fp);
+        }
+    }
+    if (isset($full[$billNo])) {
+        return $full[$billNo];
+    }
+    if (file_exists($bill_data_path)) {
+        $old = json_decode(gzdecode(file_get_contents($bill_data_path)));
+        return [
+            array_search($old->{'議案類別'} ?? null, BillParser::getBillTypes()) ?: null,
+            array_search($old->{'提案來源'} ?? null, BillParser::getBillSources()) ?: null,
+        ];
+    }
+    return [null, null];
+}
 
 foreach ([
     //'crawl-lis-progress.php',
@@ -105,8 +142,13 @@ foreach ($list as $idx => $v) {
         error_log("{$billNo} error: " . $e->getMessage());
         continue;
     }
-    $values->{'議案類別'} = $types[$obj->billType];
-    $values->{'提案來源'} = $sources[$obj->proposalType];
+    // 議案類別、提案來源只在議事網清單（bill-list.jsonl）的 billType、proposalType 裡，議案頁 HTML 沒有。
+    // 清單只有 id（自己組的重匯清單，例 {"id":"..."}）時從 bill-list.jsonl.00.*（全部屆期的清單）查，
+    // 查不到就沿用原本 bill-data 的值，不要寫成空值。2026-12-26 用只有 id 的清單全量重匯，
+    // 舊編號（16 碼，第 5～10 屆）107,230 件的議案類別、提案來源變成空值，法律案的 laws 也跟著沒算
+    [$bill_type, $proposal_type] = billTypeOf($billNo, $obj, $bill_data_path);
+    $values->{'議案類別'} = $types[$bill_type] ?? null;
+    $values->{'提案來源'} = $sources[$proposal_type] ?? null;
     if ($billNo == '1020304070200400') {
         $values->{'提案人'} = ['親民黨立法院黨團', '李桐豪'];
     }
