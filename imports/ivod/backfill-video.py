@@ -1,7 +1,7 @@
 """補下載舊的 Full 影片給畫面分析（cron/1hr/ivod-frames.php → run-frames.py 會接手分析、跑完刪影片）。
 
 新影片由 ivod-wav-full.php 轉 wav 時順便存下；這支補 cron 接上之前就轉完的。
-  - 一次只抓一支，TS 分段依序下載、不並行（不要對立法院造成負擔），1M 畫質；6632（2013-09）以前的舊影片只有 300K，改抓 300K（見 FIRST_1M_ID）
+  - 長期回補同時抓 DOWNLOAD_WORKERS（2）支，每支的 TS 分段依序下載（IVOD 影片是中華電信的服務、立法院付固定年費，2026-12-29），1M 畫質；6632（2013-09）以前的舊影片只有 300K，改抓 300K（見 FIRST_1M_ID）
   - 存到 IVOD_VIDEO_DIR（預設 imports/ivod/video-cache）/{id}.mp4；分段先放 {id}.parts/，接好才改名，失敗就清掉
   - video-cache 裡待分析的影片超過 --max-gb（預設 8）就等分析消化；系統碟剩不到 50GB 就停
   - 已分析過（frames/{id}/result.json）、已經在 video-cache、失敗 3 次的跳過
@@ -148,6 +148,7 @@ def has_ai_transcript(vid):
 
 
 QUEUE_ORDER = 'no-ai-first'
+DOWNLOAD_WORKERS = 2     # 長期回補同時下載幾支（--continue）；每支的 TS 分段還是依序下載
 
 # 歷史 IVOD 補 AI 逐字稿（2026-12-25 Ronny 決定、infra 同意）：還沒有 AI 逐字稿的影片下載完，從 mp4 抽 wav 放 wav/，
 # whisper-transcript.php 把這些歷史 wav 送 asr-tool（2026-12-28 起全天，見那邊的說明），做完就刪 wav。不另外向立法院下載。
@@ -344,53 +345,88 @@ def run_continue(a):
         print(f'歷史 ASR 待消化 {b["n"]} 支（wav {b["wavs"]}、等抽 wav 的 mp4 {b["mp4s"]}），'
               f'降到 {BACKLOG_RESUME} 支以下再下載', file=sys.stderr, flush=True)
         return 0
-    for vid in queue(a.until):
-        if os.path.exists(os.path.join(FDIR, vid, 'result.json')) or os.path.exists(os.path.join(VDIR, f'{vid}.mp4')):
-            continue
-        fail = os.path.join(FDIR, f'{vid}.fail')
-        if os.path.exists(fail) and int(open(fail).read() or 0) >= 3:
-            continue
-        # 檢查點（每支影片下載前）：時間、暫存空間、全站降速、系統碟
-        if time.time() - start > a.max_minutes * 60 or cache_gb() > a.max_gb:
-            break
-        if os.path.exists(PAUSE_FILE):
-            print(f'{PAUSE_FILE} 存在（暫停磁碟重 IO 的批次），這一輪不下載', file=sys.stderr)
-            break
-        if slowdown and slowdown.active():
-            # 每天被降速擋下幾輪（一輪約 5 分鐘），週報給 infra 判斷門檻是否太嚴
-            skips = st.get('slowdown_skips', {})
-            day = time.strftime('%F')
-            skips[day] = skips.get(day, 0) + 1
-            st = state(slowdown_skips=dict(sorted(skips.items())[-30:]))
-            print('[slowdown] 全站降速中，這一輪不下載', file=sys.stderr)
-            break
-        if shutil.disk_usage(VDIR).free < MIN_FREE:
-            print(f'系統碟剩不到 {MIN_FREE / 1e9:.0f}GB，停止', file=sys.stderr)
-            return 1
-        os.makedirs(VDIR, exist_ok=True)
-        t0 = time.time()
-        try:
-            n = download(vid)
-        except VideoError as e:
-            k = 3 if e.gone else (int(open(fail).read() or 0) if os.path.exists(fail) else 0) + 1
-            os.makedirs(FDIR, exist_ok=True)
-            with open(fail, 'w') as fh:
-                fh.write(str(k))
-            print(f'{vid}: {e}，記失敗 {k} 次{"（不再嘗試）" if k >= 3 else ""}，換下一支', file=sys.stderr, flush=True)
-            continue
-        except Exception as e:
-            errors = st['errors'] + 1
-            wait = min(21600, 600 * 3 ** (errors - 1))
-            st = state(errors=errors, backoff_until=time.time() + wait)
-            print(f'{vid}: 下載失敗（第 {errors} 次連續失敗）{e}；{wait // 60} 分鐘後再試', file=sys.stderr, flush=True)
-            return 0
-        if st['errors']:
-            st = state(errors=0, backoff_until=0)
-        size = os.path.getsize(os.path.join(VDIR, f'{vid}.mp4')) / 1e9
-        print(f'{vid}: {n} 段、{size:.2f} GB、{(time.time() - t0) / 60:.1f} 分鐘', flush=True)
-        done += 1
-        extract_wav(vid, deadline + 600)
-    return 0
+    # 同時下載 DOWNLOAD_WORKERS 支（2026-12-29 Ronny：IVOD 影片是中華電信的服務、立法院每年付固定費用，抓兇一點不影響立法院）。
+    # 每支影片開始前照樣檢查時間、暫存空間、降速、系統碟；一支做完才補下一支，抽 wav 在主執行緒做
+    from concurrent.futures import ThreadPoolExecutor, FIRST_COMPLETED, wait as fwait
+    todo = iter(queue(a.until))
+    running = {}
+    stop = None              # 不再開新的下載的原因（手上的照樣做完）
+
+    def next_vid():
+        nonlocal stop, st
+        for vid in todo:
+            if vid in running.values():
+                continue
+            if os.path.exists(os.path.join(FDIR, vid, 'result.json')) or os.path.exists(os.path.join(VDIR, f'{vid}.mp4')):
+                continue
+            fail = os.path.join(FDIR, f'{vid}.fail')
+            if os.path.exists(fail) and int(open(fail).read() or 0) >= 3:
+                continue
+            # 檢查點（每支影片下載前）：時間、暫存空間、全站降速、系統碟
+            if time.time() - start > a.max_minutes * 60 or cache_gb() > a.max_gb:
+                stop = 'limit'
+                return None
+            if os.path.exists(PAUSE_FILE):
+                print(f'{PAUSE_FILE} 存在（暫停磁碟重 IO 的批次），這一輪不下載', file=sys.stderr)
+                stop = 'pause'
+                return None
+            if slowdown and slowdown.active():
+                # 每天被降速擋下幾輪（一輪約 5 分鐘），週報給 infra 判斷門檻是否太嚴
+                skips = st.get('slowdown_skips', {})
+                day = time.strftime('%F')
+                skips[day] = skips.get(day, 0) + 1
+                st = state(slowdown_skips=dict(sorted(skips.items())[-30:]))
+                print('[slowdown] 全站降速中，這一輪不下載', file=sys.stderr)
+                stop = 'slowdown'
+                return None
+            if shutil.disk_usage(VDIR).free < MIN_FREE:
+                print(f'系統碟剩不到 {MIN_FREE / 1e9:.0f}GB，停止', file=sys.stderr)
+                stop = 'disk'
+                return None
+            return vid
+        stop = 'done'
+        return None
+
+    os.makedirs(VDIR, exist_ok=True)
+    ret = 0
+    with ThreadPoolExecutor(DOWNLOAD_WORKERS) as ex:
+        while True:
+            while stop is None and len(running) < DOWNLOAD_WORKERS:
+                vid = next_vid()
+                if not vid:
+                    break
+                running[ex.submit(lambda v: (time.time(), download(v)), vid)] = vid
+            if not running:
+                break
+            finished, _ = fwait(running, return_when=FIRST_COMPLETED)
+            for fut in finished:
+                vid = running.pop(fut)
+                fail = os.path.join(FDIR, f'{vid}.fail')
+                try:
+                    t0, n = fut.result()
+                except VideoError as e:
+                    k = 3 if e.gone else (int(open(fail).read() or 0) if os.path.exists(fail) else 0) + 1
+                    os.makedirs(FDIR, exist_ok=True)
+                    with open(fail, 'w') as fh:
+                        fh.write(str(k))
+                    print(f'{vid}: {e}，記失敗 {k} 次{"（不再嘗試）" if k >= 3 else ""}，換下一支', file=sys.stderr, flush=True)
+                    continue
+                except Exception as e:
+                    errors = st['errors'] + 1
+                    wait_s = min(21600, 600 * 3 ** (errors - 1))
+                    st = state(errors=errors, backoff_until=time.time() + wait_s)
+                    print(f'{vid}: 下載失敗（第 {errors} 次連續失敗）{e}；{wait_s // 60} 分鐘後再試', file=sys.stderr, flush=True)
+                    stop = 'error'       # 不開新的；另一支在下載的照樣做完
+                    continue
+                if st['errors']:
+                    st = state(errors=0, backoff_until=0)
+                size = os.path.getsize(os.path.join(VDIR, f'{vid}.mp4')) / 1e9
+                print(f'{vid}: {n} 段、{size:.2f} GB、{(time.time() - t0) / 60:.1f} 分鐘', flush=True)
+                done += 1
+                extract_wav(vid, deadline + 600)
+            if stop == 'disk':
+                ret = 1
+    return ret
 
 
 if __name__ == '__main__':
