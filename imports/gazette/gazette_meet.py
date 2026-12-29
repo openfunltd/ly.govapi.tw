@@ -114,7 +114,8 @@ def classify(term, sess, body):
     if m:
         codes = committee_codes(m[1])
         return '委員會預算審查', None, int(m[2]), codes
-    if '預算' in body:
+    # 「預算及決算委員會」是委員會名稱（第 6 屆以前），不是預算審查
+    if '預算' in body.replace('預算及決算', ''):
         return '預算審查', None, None, None
     m = re.fullmatch(r'(.+?)第(\d+)次聯席(?:委員)?', body) or re.fullmatch(r'(.+?)聯席會?(?:議)?第(\d+)次', body)
     if m:
@@ -141,7 +142,8 @@ def parse_book(path):
             # 書末索引頁：標題後面接事由和頁次，不是內文
             pass
         for i, raw in enumerate(lines):
-            line = norm(raw)
+            # 第 6 屆早期的內文標題前面有編號：「十一、立法院第 6 屆第 1 會期內政及民族委員會第 10 次全體委員會議紀錄」
+            line = re.sub(r'^[一二三四五六七八九十]+、(?=立法院第)', '', norm(raw))
             if not line.startswith('立法院第'):
                 continue
             # 標題太長斷成兩行：接下一行再試
