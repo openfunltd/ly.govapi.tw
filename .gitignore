@@ -26,6 +26,7 @@ imports/gazette/dangtuan-data
 imports/gazette/dangtuan-pdf
 imports/gazette/dangtuan-tikahtml
 imports/gazette/error.log
+imports/gazette/ppg-download-error.log
 imports/gazette/vote-processed.json
 imports/gazette/chair-index.json
 imports/meet/ppg_meet_page

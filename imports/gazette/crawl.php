@@ -1,6 +1,7 @@
 <?php
 
 include(__DIR__ . '/../../init.inc.php');
+include(__DIR__ . '/ppg-download.inc.php');
 
 $handle_gazette = function($hits) {
     $gazette = null;
@@ -64,25 +65,18 @@ foreach ($handle_gazette($obj->hits->hits) as $gazette) {
     $new_pdf = false;
     if (!file_exists($gazette_pdffile) or filesize($gazette_pdffile) < 1000) {
         $new_pdf = true;
-        system(sprintf("curl --user-agent %s -4 -o %s %s",
-            escapeshellarg('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/58.0.3029.110 Safari/537.3'),
-            escapeshellarg(__DIR__ . "/tmp.pdf"),
-            escapeshellarg($gazette->ppg_full_gazette_url)), $ret);
-        if ($ret) {
-            print_r($gazette);
-            throw new Exception('curl failed');
+        // 回應不是 200（例如 429）時 ppg_download 記到 ppg-download-error.log，跳過這一冊，不中斷整輪排程（後面還有 crawl-doc）
+        if (!ppg_download($gazette->ppg_full_gazette_url, __DIR__ . "/tmp.pdf")) {
+            continue;
         }
-        // 公報網忙碌時會回 HTTP 429，內容是純文字「Too Many Requests」（2026-12-29 15:08 1159502 存成 17 bytes 的 .pdf，
-        // pdftotext 失敗丟例外，整輪 gazette 排程停在這裡，後面的 crawl-doc 沒跑，1159501 的 doc 都沒轉 html）。
-        // 不是 PDF 就不存檔、跳過這一冊，下一輪再下載
+        // 200 但內容不是 PDF（錯誤頁）也跳過
         if (file_get_contents(__DIR__ . "/tmp.pdf", false, null, 0, 5) !== '%PDF-') {
             error_log("公報 PDF 下載內容不是 PDF，跳過，下一輪再試: {$gazette->gazette_id} " . $gazette->ppg_full_gazette_url
                 . ' 內容開頭: ' . mb_substr(preg_replace('#\s+#u', ' ', (string)file_get_contents(__DIR__ . "/tmp.pdf", false, null, 0, 200)), 0, 100));
             unlink(__DIR__ . "/tmp.pdf");
             continue;
         }
-        copy(__DIR__ . "/tmp.pdf", $gazette_pdffile);
-        unlink(__DIR__ . "/tmp.pdf");
+        rename(__DIR__ . "/tmp.pdf", $gazette_pdffile);
     }
 
     $gazette_txtfile = __DIR__ . "/gazette-txt/{$gazette->gazette_id}.txt";

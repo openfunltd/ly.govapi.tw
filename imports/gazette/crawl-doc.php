@@ -1,6 +1,7 @@
 <?php
 
 include(__DIR__ . '/../../init.inc.php');
+include(__DIR__ . '/ppg-download.inc.php');
 
 $cmd = [
     'size' => 10000,
@@ -52,19 +53,11 @@ foreach ($obj->hits->hits as $hit) {
         }
 
         $docfilepath = __DIR__ . "/docfile/{$docfilename}";
-        $download_doc = function () use ($docfilepath, $docUrl, $source) {
-            system(sprintf("curl --user-agent %s -4 -o %s %s",
-                escapeshellarg('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/58.0.3029.110 Safari/537.3'),
-                escapeshellarg(__DIR__ . "/tmp.doc"), escapeshellarg($docUrl)), $ret);
-            if ($ret) {
-                print_r($source);
-                throw new Exception('curl failed');
-            }
-            copy(__DIR__ . "/tmp.doc", $docfilepath);
-            unlink(__DIR__ . "/tmp.doc");
-        };
         if (!file_exists($docfilepath) or filesize($docfilepath) < 1000) {
-            $download_doc();
+            // 回應不是 200（例如 429）時 ppg_download 記到 ppg-download-error.log，跳過這個檔，下一輪再下載
+            if (!ppg_download($docUrl, $docfilepath)) {
+                continue;
+            }
         }
 
         $agenda_html_path = __DIR__ . "/agenda-html/{$docfilename}.html";
@@ -109,7 +102,9 @@ foreach ($obj->hits->hits as $hit) {
                 if ($try == 0) {
                     error_log("tika 422，重新下載 doc: " . $docfilename);
                     unlink($docfilepath);
-                    $download_doc();
+                    if (!ppg_download($docUrl, $docfilepath)) {
+                        continue 2;   // 下一份 doc
+                    }
                 }
             }
             if ($http_code == 422) {
