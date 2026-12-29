@@ -964,7 +964,7 @@ class LYLib
      *   - 起是當天第一個時間、訖是最後一個；只有一個時間就沒有訖
      * 解析不了回傳空陣列
      */
-    public static function parseProceedingTime($str)
+    public static function parseProceedingTime($str, $expect_years = null)
     {
         $str = mb_convert_kana((string)$str, 'n', 'UTF-8');   // 全形數字轉半形
         $days = [];   // date => 這天依序出現的時間
@@ -977,6 +977,20 @@ class LYLib
             if (preg_match('#(?:(?:中華民國)?(\d+)年)?(\d+)月(\d+)日#u', $line, $m, PREG_OFFSET_CAPTURE)) {
                 if ($m[1][0] !== '' and $m[1][1] >= 0) {
                     $year = intval($m[1][0]);
+                }
+                // 年份筆誤（第 8 屆第 1 會期議事錄寫「100年3月22日（星期四）」，應是 101 年）：有給這個會期的年份（$expect_years，西元）時，
+                // 原文年份不在裡面、後面寫的星期幾也跟日期對不上，就換成會期年份裡星期幾對得上的那年；
+                // 原文年份在會期年份裡、只是星期幾對不上的（可能是日或星期寫錯，看不出哪個對）照原文
+                if ($year and $expect_years and !in_array($year + 1911, $expect_years)
+                    and preg_match('#^\s*[（(]\s*星期([一二三四五六日天])#u', substr($line, $m[0][1] + strlen($m[0][0])), $w)) {
+                    $want = mb_strpos('一二三四五六日', $w[1] == '天' ? '日' : $w[1]) + 1;   // date('N')：星期一 = 1
+                    foreach ($expect_years as $y) {
+                        if (checkdate(intval($m[2][0]), intval($m[3][0]), $y)
+                            and intval(date('N', mktime(0, 0, 0, intval($m[2][0]), intval($m[3][0]), $y))) === $want) {
+                            $year = $y - 1911;
+                            break;
+                        }
+                    }
                 }
                 if (!$year or !checkdate(intval($m[2][0]), intval($m[3][0]), $year + 1911)) {
                     $date = null;
@@ -1031,13 +1045,27 @@ class LYLib
     }
 
     /**
+     * 某屆某會期開會的西元年份（parseProceedingTime 校正年份筆誤用）：第 4 屆起每屆 3 年 6 個會期（第 8 屆起 4 年 8 個會期），
+     * 單數會期 2～7 月、雙數會期 9 月～隔年 1 月（延會、臨時會可能到隔年 1、2 月，也算進去）
+     */
+    public static function sessionYears($term, $session)
+    {
+        $start = [4 => 1999, 5 => 2002, 6 => 2005, 7 => 2008, 8 => 2012, 9 => 2016, 10 => 2020, 11 => 2024][intval($term)] ?? null;
+        if (!$start or !intval($session)) {
+            return null;
+        }
+        $y = $start + intdiv(intval($session) - 1, 2);
+        return intval($session) % 2 ? [$y] : [$y, $y + 1];
+    }
+
+    /**
      * 沒有開放資料會議資料（meet_data）的會議（開放資料缺的第 8 屆早期、從公報還原的第 4～7 屆），
      * 用議事錄的時間、地點補成同樣格式的 meet_data，每天一筆，標「資料來源: 議事錄」；沒有會議編號、議事網連結
      */
-    public static function meetDataFromProceeding($proceeding, $name)
+    public static function meetDataFromProceeding($proceeding, $name, $expect_years = null)
     {
         $rows = [];
-        foreach (self::parseProceedingTime($proceeding->{'時間'} ?? '') as $day) {
+        foreach (self::parseProceedingTime($proceeding->{'時間'} ?? '', $expect_years) as $day) {
             $rows[] = (object)[
                 'meetingName' => $name,
                 'date' => $day['date'],
@@ -1082,7 +1110,7 @@ class LYLib
         // 沒有開放資料的會議資料：用議事錄的時間、地點補（2026-12-29）
         if ($target == 'db' and !(property_exists($source, 'meet_data') and is_array($source->meet_data) and count($source->meet_data))
             and ($source->{'議事錄'} ?? false)) {
-            $rows = self::meetDataFromProceeding($source->{'議事錄'}, $source->name);
+            $rows = self::meetDataFromProceeding($source->{'議事錄'}, $source->name, self::sessionYears($source->term ?? null, $source->sessionPeriod ?? null));
             if ($rows) {
                 $source->meet_data = $rows;
             }
