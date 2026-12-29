@@ -100,8 +100,13 @@ def segments_q(vid, quality):
     return [base + t for t in ts]
 
 
+def cached_mp4s():
+    """暫存裡下載完成的 {id}.mp4（排除合併中、或程式被砍留下的 {id}.tmp.mp4）"""
+    return [f for f in glob.glob(os.path.join(VDIR, '*.mp4')) if re.fullmatch(r'\d+\.mp4', os.path.basename(f))]
+
+
 def cache_gb():
-    return sum(os.path.getsize(p) for p in glob.glob(os.path.join(VDIR, '*.mp4'))) / 1e9
+    return sum(os.path.getsize(p) for p in cached_mp4s()) / 1e9
 
 
 def download(vid):
@@ -191,7 +196,7 @@ def backlog(st):
     """回傳 (可以下載嗎, 狀態)。待 ASR 支數超過 BACKLOG_STOP 停、低於 BACKLOG_RESUME 恢復（狀態記在 backfill-video-state.json）；
     有待 ASR 的、卻 STALL_HOURS 小時沒有歷史影片做完 ASR，回傳的狀態帶 stall 訊息"""
     wavs = len(glob.glob(os.path.join(WAV_DIR, 'full-*.wav')))
-    mp4s = sum(1 for f in glob.glob(os.path.join(VDIR, '*.mp4'))
+    mp4s = sum(1 for f in cached_mp4s()
                if os.path.exists(os.path.join(FDIR, os.path.basename(f)[:-4], 'result.json')) and needs_wav(os.path.basename(f)[:-4]))
     n = wavs + mp4s
     paused = n > BACKLOG_STOP or (st.get('backlog_paused') and n >= BACKLOG_RESUME)
@@ -325,7 +330,7 @@ def run_continue(a):
     done = 0
     deadline = start + a.max_minutes * 60
     # 暫存裡已下載、還沒抽 wav 的先抽（新的先，畫面分析也是新的先做完刪掉）
-    for f in sorted(glob.glob(os.path.join(VDIR, '*.mp4')), key=lambda f: -int(os.path.basename(f)[:-4])):
+    for f in sorted(cached_mp4s(), key=lambda f: -int(os.path.basename(f)[:-4])):
         if time.time() > deadline:
             break
         extract_wav(os.path.basename(f)[:-4], deadline)
