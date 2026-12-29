@@ -17,8 +17,12 @@ $pid_file = "{$dir}/live-asr/live-asr.pid";
 const START_IF_NEW = 180;    // 3 分鐘內有新錄音就啟動
 const STOP_IF_IDLE = 1800;   // 30 分鐘沒有新錄音就停
 
-$lock = fopen('/tmp/lycron-live-asr-guard.lock', 'c');
+// 鎖檔的 fd 會被 setsid 啟動的 live-asr.php、push 繼承（同一個 open file description），結束時不明確解鎖的話，
+// 子程式活著鎖就一直在，之後每分鐘的 guard 都拿不到鎖直接結束（2026-12-29 08:46 起狀態檔不再更新、閒置也停不掉）。
+// 所以結束時一定 LOCK_UN；鎖檔改名，避開舊檔還被 12-29 那次啟動的子程式鎖著
+$lock = fopen('/tmp/lycron-live-asr-guard-v2.lock', 'c');
 if (!flock($lock, LOCK_EX | LOCK_NB)) return;
+register_shutdown_function(fn() => flock($lock, LOCK_UN));
 
 // 今天最新一段直播錄音的時間：只看各會議室目錄的修改時間（錄音每分鐘新增一個 .ts，目錄時間跟著更新，
 // 2026-12-28 比對 7 間會議室都跟最新的 .ts 一致），不列、不 stat 裡面的檔案（錄音目錄在忙碌的 sdb 上）。
