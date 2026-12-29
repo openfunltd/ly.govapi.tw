@@ -148,7 +148,7 @@ foreach ($meet_map as $meet_id => $meet) {
     if ($meet->meet_type != '院會') {
         continue;
     }
-    foreach ($meet->meet_data as $md) {
+    foreach ($meet->meet_data ?? [] as $md) {   // 不在 42-meet.jsonl 的會議沒有 meet_data
         $plenary_dates[$md->date] = true;
     }
 }

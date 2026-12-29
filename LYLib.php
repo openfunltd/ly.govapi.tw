@@ -956,6 +956,100 @@ class LYLib
         return array_keys($found);
     }
 
+    /**
+     * 議事錄「時間」欄（公報、議事錄的開頭）解析成每天的開會起訖：[['date' => 'Y-m-d', 'startTime' => ..., 'endTime' => ...], ...]
+     * 例：「中華民國102年4月29日（星期一）上午9時2分至下午1時3分、下午2時43分至4時20分\n中華民國102年5月1日（星期三）上午9時1分至12時10分」
+     *   - 一天一行；後面幾行常省略年（「4月10日（星期二）…」），沿用前一行的年
+     *   - 沒寫上午／下午的時間沿用前一個的；下午、晚上 1～11 時加 12；比前一個時間早又小於 12 時的也加 12（「上午10時至1時」）
+     *   - 起是當天第一個時間、訖是最後一個；只有一個時間就沒有訖
+     * 解析不了回傳空陣列
+     */
+    public static function parseProceedingTime($str)
+    {
+        $str = mb_convert_kana((string)$str, 'n', 'UTF-8');   // 全形數字轉半形
+        $days = [];   // date => 這天依序出現的時間
+        $year = null;
+        $date = null;
+        $period = null;
+        $prev = null;
+        foreach (preg_split('#[\n；]+#u', $str) as $line) {   // 一天一行，也有用「；」隔開的
+            $rest = $line;
+            if (preg_match('#(?:(?:中華民國)?(\d+)年)?(\d+)月(\d+)日#u', $line, $m, PREG_OFFSET_CAPTURE)) {
+                if ($m[1][0] !== '' and $m[1][1] >= 0) {
+                    $year = intval($m[1][0]);
+                }
+                if (!$year or !checkdate(intval($m[2][0]), intval($m[3][0]), $year + 1911)) {
+                    $date = null;
+                    continue;
+                }
+                $new_date = sprintf('%04d-%02d-%02d', $year + 1911, $m[2][0], $m[3][0]);
+                if ($new_date !== $date) {
+                    $period = null;
+                    $prev = $days[$new_date] ?? false ? end($days[$new_date])[1] : null;
+                }
+                $date = $new_date;
+                $rest = substr($line, $m[0][1] + strlen($m[0][0]));
+            }
+            if (!$date) {
+                continue;   // 還沒出現日期的行（或日期不對）不算
+            }
+            // 沒有日期的行（「下午2時31分至12時」）接在前一天後面
+            preg_match_all('#(上午|中午|下午|晚上)?(\d{1,2})時(?:(\d{1,2})分)?#u', $rest, $tm, PREG_SET_ORDER);
+            foreach ($tm as $t) {
+                if ($t[1] !== '') {
+                    $period = $t[1];
+                }
+                $h = intval($t[2]);
+                $i = intval($t[3] ?? 0);
+                if (in_array($period, ['下午', '晚上']) and $h == 12 and !is_null($prev) and $prev > 720) {
+                    [$h, $i] = [23, 59];   // 「下午2時31分至12時」：開到午夜
+                } elseif (in_array($period, ['下午', '晚上']) and $h < 12) {
+                    $h += 12;
+                } elseif ($period === '中午' and $h < 6) {
+                    $h += 12;
+                }
+                if (!is_null($prev) and $h * 60 + $i < $prev and $h < 12) {
+                    $h += 12;
+                }
+                if ($h > 23 or $i > 59) {
+                    continue;
+                }
+                $prev = $h * 60 + $i;
+                $days[$date][] = [sprintf('%sT%02d:%02d:00', $date, $h, $i), $prev];
+            }
+        }
+        $ret = [];
+        foreach ($days as $date => $times) {
+            $start = $times[0];
+            $end = count($times) > 1 ? end($times) : null;
+            if ($end and $end[1] <= $start[1]) {
+                $end = null;   // 訖比起早（原文筆誤，如「上午9時至9時」）就不給訖
+            }
+            $ret[] = ['date' => $date, 'startTime' => $start[0], 'endTime' => $end ? $end[0] : null];
+        }
+        return $ret;
+    }
+
+    /**
+     * 沒有開放資料會議資料（meet_data）的會議（開放資料缺的第 8 屆早期、從公報還原的第 4～7 屆），
+     * 用議事錄的時間、地點補成同樣格式的 meet_data，每天一筆，標「資料來源: 議事錄」；沒有會議編號、議事網連結
+     */
+    public static function meetDataFromProceeding($proceeding, $name)
+    {
+        $rows = [];
+        foreach (self::parseProceedingTime($proceeding->{'時間'} ?? '') as $day) {
+            $rows[] = (object)[
+                'meetingName' => $name,
+                'date' => $day['date'],
+                'startTime' => $day['startTime'],
+                'endTime' => $day['endTime'],
+                'meetingRoom' => trim($proceeding->{'地點'} ?? '') ?: null,
+                '資料來源' => '議事錄',
+            ];
+        }
+        return $rows;
+    }
+
     public static function buildMeet($source, $target = 'api')
     {
         $source->dates = [];
@@ -985,20 +1079,37 @@ class LYLib
             }
         }
 
+        // 沒有開放資料的會議資料：用議事錄的時間、地點補（2026-12-29）
+        if ($target == 'db' and !(property_exists($source, 'meet_data') and is_array($source->meet_data) and count($source->meet_data))
+            and ($source->{'議事錄'} ?? false)) {
+            $rows = self::meetDataFromProceeding($source->{'議事錄'}, $source->name);
+            if ($rows) {
+                $source->meet_data = $rows;
+            }
+        }
         if (property_exists($source, 'meet_data') and is_array($source->meet_data) and count($source->meet_data)) {
             foreach ($source->meet_data as $meet) {
                 $source->dates[] = $meet->date;
             }
             $source->dates = array_values(array_unique($source->dates));
-        } elseif (is_array($source->{'發言紀錄'}) and count($source->{'發言紀錄'})) {
+        } elseif (is_array($source->{'發言紀錄'} ?? null) and count($source->{'發言紀錄'})) {
             foreach ($source->{'發言紀錄'} as $agenda) {
                 $source->dates[] = $agenda->smeetingDate;
             }
             $source->dates = array_values(array_unique($source->dates));
+        } elseif (is_array($source->{'公報發言紀錄'} ?? null) and count($source->{'公報發言紀錄'})) {
+            // 都沒有的話用公報發言紀錄的開會日期（2026-12-29）
+            foreach ($source->{'公報發言紀錄'} as $agenda) {
+                foreach ((array)($agenda->meetingDate ?? []) as $date) {
+                    $source->dates[] = $date;
+                }
+            }
+            $source->dates = array_values(array_unique($source->dates));
+            sort($source->dates);
         }
         if ($target == 'api' and is_array($source->meet_data) and count($source->meet_data)) {
             foreach ($source->meet_data as $idx => $meet_data) {
-                if (strlen($meet_data->meetingNo) < 15) {
+                if (strlen($meet_data->meetingNo ?? '') and strlen($meet_data->meetingNo) < 15) {   // 議事錄補的 meet_data 沒有會議編號
                     $meet_data->ppg_url = sprintf("https://ppg.ly.gov.tw/ppg/sittings/%s/details?meetingDate=%d/%02d/%02d",
                         $meet_data->meetingNo,
                         date('Y', strtotime($meet_data->date)) - 1911,
