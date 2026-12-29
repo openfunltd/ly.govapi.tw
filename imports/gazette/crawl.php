@@ -72,6 +72,15 @@ foreach ($handle_gazette($obj->hits->hits) as $gazette) {
             print_r($gazette);
             throw new Exception('curl failed');
         }
+        // 公報網忙碌時會回 HTTP 429，內容是純文字「Too Many Requests」（2026-12-29 15:08 1159502 存成 17 bytes 的 .pdf，
+        // pdftotext 失敗丟例外，整輪 gazette 排程停在這裡，後面的 crawl-doc 沒跑，1159501 的 doc 都沒轉 html）。
+        // 不是 PDF 就不存檔、跳過這一冊，下一輪再下載
+        if (file_get_contents(__DIR__ . "/tmp.pdf", false, null, 0, 5) !== '%PDF-') {
+            error_log("公報 PDF 下載內容不是 PDF，跳過，下一輪再試: {$gazette->gazette_id} " . $gazette->ppg_full_gazette_url
+                . ' 內容開頭: ' . mb_substr(preg_replace('#\s+#u', ' ', (string)file_get_contents(__DIR__ . "/tmp.pdf", false, null, 0, 200)), 0, 100));
+            unlink(__DIR__ . "/tmp.pdf");
+            continue;
+        }
         copy(__DIR__ . "/tmp.pdf", $gazette_pdffile);
         unlink(__DIR__ . "/tmp.pdf");
     }
