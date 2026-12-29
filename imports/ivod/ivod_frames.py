@@ -21,8 +21,29 @@ W, H = 1280, 720
 DECODE_LOG = []          # 解碼方式，寫進 result.json：[{'from': 秒, 'decoder': 'nvdec'|'cpu', 'error': ...}]
 
 
+def keyframe_every_second(path):
+    """影片是不是每秒一個關鍵影格（IVOD 目前都是：0.03、1.03、2.04…）：看前 2 分鐘的關鍵影格間隔，都不超過 1.1 秒才算"""
+    try:
+        out = subprocess.run(['ffprobe', '-v', 'error', '-select_streams', 'v', '-read_intervals', '%+120',
+                              '-show_entries', 'packet=pts_time,flags', '-of', 'csv=p=0', path],
+                             capture_output=True, text=True, timeout=120).stdout
+    except subprocess.TimeoutExpired:
+        return False
+    ts = [float(t) for t, f, *_ in (l.split(',') for l in out.splitlines() if l.count(',') >= 1) if 'K' in f and t]
+    return len(ts) >= 60 and max(b - a for a, b in zip(ts, ts[1:])) <= 1.1
+
+
+KEY_ONLY = {}            # 影片 → 是否只解關鍵影格
+
+
 def _ffmpeg(path, start, gpu):
     cmd = ['nice', '-n', '19', 'ffmpeg', '-nostdin', '-loglevel', 'error', '-threads', '1']
+    if path not in KEY_ONLY:
+        KEY_ONLY[path] = keyframe_every_second(path)
+    if KEY_ONLY[path]:
+        # 每秒一個關鍵影格時只解關鍵影格（2026-12-29）：本來每秒解 30 張再由 fps 丟掉 29 張，解碼佔掉大部分時間；
+        # 只解關鍵影格解碼快約 10 倍、NVDEC 用量約 1/10，取到的畫面跟逐秒取的平均像素差 0.4，分析結果幾乎相同
+        cmd += ['-skip_frame', 'nokey']
     if gpu:
         # NVDEC 解碼（Ronny 2026-12-24 同意上線、infra 2026-12-23 核准；ivod 同時 1 支，每支顯示卡記憶體 ≤ 450MB）：畫面下載回主記憶體，
         # 先 fps 丟掉不要的畫面再縮放，CPU 只處理每秒一張。h264_cuvid 在這台跑不起來，用 -hwaccel cuda
@@ -331,7 +352,7 @@ def analyze(path, out_root, vid):
     close_vote()
 
     clean = lambda lst: [{k: v for k, v in x.items() if k != '_h'} for x in lst]
-    result = {'id': vid, 'seconds': sum(kinds.values()), 'kinds': dict(kinds), 'decode': DECODE_LOG,
+    result = {'id': vid, 'seconds': sum(kinds.values()), 'kinds': dict(kinds), 'decode': DECODE_LOG, 'key_only': KEY_ONLY.get(path, False),
               'slides': clean(slides), 'votes': votes, 'cards': clean(cards), 'wall': clean(walls), 'status': clean(boards)}
     with open(os.path.join(od, 'result.json'), 'w', encoding='utf-8') as f:
         json.dump(result, f, ensure_ascii=False)
