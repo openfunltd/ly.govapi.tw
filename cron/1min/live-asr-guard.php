@@ -49,8 +49,10 @@ $idle = time() - $latest;
 if (!$php_alive and $idle < START_IF_NEW and !file_exists("{$dir}/live-asr.disabled")) {
     $log_dir = "{$dir}/live-asr/" . date('Ymd');
     @mkdir($log_dir, 0775, true);
+    // LIVE_ASR_NO_SLOWDOWN、LIVE_ASR_MAX_LOAD=40：即時轉錄最優先，全站降速不擋、load1 超過 40 才暫停（infra 2026-12-30 長期規則；
+    // 原本 load1 > 25 或降速就停，12-30 09:30 起逐字稿停了數分鐘）
     // LIVE_REC_TMP：錄音 worker（森林 pure-tw.gov.ly.ivod-最新實況）的暫存目錄，有 4 秒小段，接上才不用等每分鐘合併（延遲約 10 秒，沒接上約 60～70 秒）
-    $env = 'LIVE_ASR_STREAM=1 LIVE_ASR_ROOMS=8 LIVE_ASR_START_BACK=180 LIVE_ASR_STREAM_MAX=180 LIVE_ASR_BIG_MAX=180 LIVE_REC_TMP=/tmp/ivod-live';
+    $env = 'LIVE_ASR_STREAM=1 LIVE_ASR_ROOMS=8 LIVE_ASR_START_BACK=180 LIVE_ASR_STREAM_MAX=180 LIVE_ASR_BIG_MAX=180 LIVE_REC_TMP=/tmp/ivod-live LIVE_ASR_NO_SLOWDOWN=1 LIVE_ASR_MAX_LOAD=40';
     $start = fn($cmd, $log) => intval(shell_exec(sprintf('cd %s && setsid nohup %s >> %s 2>&1 < /dev/null & echo $!',
         escapeshellarg($dir), $cmd, escapeshellarg($log))));
     $pids['php'] = $start("env {$env} nice php live-asr.php", "{$log_dir}/live-asr.log");
