@@ -37,9 +37,29 @@ $target = __DIR__ . '/../../cache/301-law.csv';
 $url = 'https://data.ly.gov.tw/odw/usageFile.action?id=301&type=CSV&fname=301_CSV.csv';
 $tmp_target = __DIR__ . '/../../cache/301-law.csv.tmp';
 $cmd = sprintf("curl -4 -o %s %s", escapeshellarg($tmp_target), escapeshellarg($url));
+// 檢查用的法律：立法院開放資料的檔案壞掉時（2026-12-30 整份變成亂碼，名稱夾著 {^E59C^} 這種標記，匯進 ES 後 /laws 的名稱全壞），
+// 這部法律的編號、名稱幾乎不會變，對不上就當下載失敗，保留上一份、不匯入
+const CHECK_LAW = ['01139000', '勞動基準法'];
+function check_law_csv($file)
+{
+    $fp = fopen($file, 'r');
+    fgetcsv($fp);
+    while ($rows = fgetcsv($fp)) {
+        if ($rows[0] == CHECK_LAW[0]) {
+            fclose($fp);
+            return $rows[1] == CHECK_LAW[1];
+        }
+    }
+    fclose($fp);
+    return false;
+}
+
 system($cmd);
 if (!filesize($tmp_target)) {
     throw new Exception("download failed");
+} elseif (!check_law_csv($tmp_target)) {
+    rename($tmp_target, "{$tmp_target}.bad");
+    throw new Exception("下載的法律清單找不到 " . implode(' ', CHECK_LAW) . "（檔案可能壞了），保留上一份、不匯入；下載的檔案在 {$tmp_target}.bad");
 } elseif (md5_file($tmp_target) != md5_file($target)) {
     rename($tmp_target, $target);
 } else {
