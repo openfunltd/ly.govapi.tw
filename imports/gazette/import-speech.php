@@ -6,6 +6,7 @@
  * 用法：
  *   php import-speech.php                       # 全部會議；只處理來源 md5 或 parser 版本變過的文件（狀態在 speech-state/）
  *   meet_id=委員會-11-5-20-18 php import-speech.php   # 單場
+ *   gztxt=1 term=7 php import-speech.php        # 第 7 屆以前：cut-meet-from-gazette-txt.php 切出的 gztxt-html/（cron 那輪不處理，要另外跑）
  *   term=11 php import-speech.php               # 只處理某屆
  *   meet_type=委員會 php import-speech.php       # 只處理某種會議
  *   force=1 php import-speech.php               # 不看狀態檔，全部重做
@@ -417,6 +418,39 @@ if (!getenv('meet_type') or getenv('meet_type') === '黨團協商') {
                     continue;
                 }
                 $targets[$lcidc_id] = ['meets' => [$meet->meet_id => $meet], 'record' => $record, 'html_path' => $html_path, 'reflow' => true];
+            }
+        }
+    }
+}
+// ---- 第 7 屆以前：沒有公報章節 doc，用 cut-meet-from-gazette-txt.php 從整冊公報文字切出的會議紀錄（gztxt-html/）----
+// 文件編號用 {公報編號}_T{序號}；頁次照樣用整冊 gazette-txt 對（GazettePageLocator::locate）
+// 量大（第 7 屆約 130 萬則發言）、內容不會再變：3hr cron 那輪不處理，要 gztxt=1 或指定 meet_id 才處理（回補時跟 infra 排時段手動跑）
+foreach ((getenv('gztxt') or $only_meet) ? glob(__DIR__ . '/gztxt-html/index-*.json') : [] as $index_file) {
+    $index = json_decode(file_get_contents($index_file));
+    $by_meet = [];
+    foreach ($index as $lcidc_id => $row) {
+        // 一個標題寫兩場會議（委員會全體會議＋聯席會議）時同一份文件掛兩場
+        $ids = $row->meet_ids ?? [$row->meet_id];
+        if ($only_meet and !in_array($only_meet, $ids)) continue;
+        foreach ($ids as $id) $by_meet[$id][$lcidc_id] = $row;
+    }
+    foreach (array_chunk(array_keys($by_meet), 200) as $ids) {
+        $must = [['terms' => ['meet_id.keyword' => $ids]]];
+        if ($only_term) $must[] = ['term' => ['term' => $only_term]];
+        if (getenv('meet_type')) $must[] = ['term' => ['meet_type.keyword' => getenv('meet_type')]];
+        $ret = Elastic::dbQuery('/{prefix}meet/_search', 'POST', json_encode([
+            'size' => count($ids), 'query' => ['bool' => ['must' => $must]],
+            '_source' => ['meet_id', 'meet_type', 'term', 'sessionPeriod', 'committees', 'dates'],
+        ]));
+        foreach ($ret->hits->hits as $hit) {
+            $meet = $hit->_source;
+            foreach ($by_meet[$meet->meet_id] as $lcidc_id => $row) {
+                $gdata = @json_decode(@file_get_contents(__DIR__ . "/gazette-data/{$row->gazette_id}.json"));
+                $record = (object)['gazette_id' => $row->gazette_id, 'meetingDate' => (array)$row->date,
+                    'page_start' => $row->page_start, 'page_end' => $row->page_end, 'pdf_url' => $gdata->pdf_url ?? null];
+                $meets = ($targets[$lcidc_id]['meets'] ?? []) + [$meet->meet_id => $meet];
+                $targets[$lcidc_id] = ['meets' => $meets, 'record' => $record,
+                    'html_path' => __DIR__ . "/gztxt-html/{$lcidc_id}.html"];
             }
         }
     }
