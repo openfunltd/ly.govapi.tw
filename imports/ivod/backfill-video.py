@@ -1,8 +1,9 @@
 """補下載舊的 Full 影片給畫面分析（cron/1hr/ivod-frames.php → run-frames.py 會接手分析、跑完刪影片）。
 
 新影片由 ivod-wav-full.php 轉 wav 時順便存下；這支補 cron 接上之前就轉完的。
-  - 長期回補同時抓 DOWNLOAD_WORKERS（2）支（有直播時 1 支），每支的 TS 分段依序下載（IVOD 影片是中華電信的服務、立法院付固定年費，2026-12-29），1M 畫質；6632（2013-09）以前的舊影片只有 300K，改抓 300K（見 FIRST_1M_ID）
-  - 存到 IVOD_VIDEO_DIR（預設 imports/ivod/video-cache）/{id}.mp4；分段先放 {id}.parts/，接好才改名，失敗就清掉
+  - 長期回補同時抓 DOWNLOAD_WORKERS（2）支（有直播時、09:00～18:00 只 1 支），每支的 TS 分段依序下載（IVOD 影片是中華電信的服務、立法院付固定年費，2026-12-29），1M 畫質；6632（2013-09）以前的舊影片只有 300K，改抓 300K（見 FIRST_1M_ID）
+  - 存到 IVOD_VIDEO_DIR（預設 imports/ivod/video-cache）/{id}.mp4：TS 分段下載後直接送進 ffmpeg（stdin）轉成 {id}.tmp.mp4，
+    做完才改名，失敗就清掉；分段不落地、不加 +faststart（只給畫面分析、抽 wav 用），磁碟只寫一份。每支限速 RATE_MB MB/s
   - video-cache 裡待分析的影片超過 --max-gb（預設 8）就等分析消化；系統碟剩不到 50GB 就停
   - 已分析過（frames/{id}/result.json）、已經在 video-cache、失敗 3 次的跳過
   - 全站降速旗標（/srv/config/slowdown，見 openfun-infra docs/slowdown-flag.md）亮著時，每支影片下載前停下來等；
@@ -109,30 +110,37 @@ def cache_gb():
     return sum(os.path.getsize(p) for p in cached_mp4s()) / 1e9
 
 
+# 2026-12-30 infra：原本分段先寫進 {id}.parts/、ffmpeg concat 合併、+faststart 再整檔重寫，磁碟寫 3 份、讀 2 份，
+# 兩支同時下載 video-cache 那顆 HDD 被打到 100MB/s 以上（09:33 load1 73）。改成分段直接送進 ffmpeg 的 stdin、不加 +faststart，
+# 磁碟只寫一份；ffmpeg 用 ionice -c3，每支限速 RATE_MB MB/s（兩支合計不超過 30MB/s）
+RATE_MB = 15
+
+
 def download(vid):
-    parts = os.path.join(VDIR, f'{vid}.parts')
     tmp = os.path.join(VDIR, f'{vid}.tmp.mp4')
+    shutil.rmtree(os.path.join(VDIR, f'{vid}.parts'), ignore_errors=True)   # 舊版留下的分段
+    p = None
     try:
-        os.makedirs(parts, exist_ok=True)
         urls = segments(vid)
-        files = []
-        for k, u in enumerate(urls):
-            f = os.path.join(parts, f'{k:05d}.ts')
-            if not os.path.exists(f):
-                data = get(u)
-                with open(f + '.tmp', 'wb') as fh:
-                    fh.write(data)
-                os.rename(f + '.tmp', f)
-            files.append(f)
-        with open(os.path.join(parts, 'list.txt'), 'w') as fh:
-            fh.write(''.join(f"file '{f}'\n" for f in files))
-        subprocess.run(['nice', 'ffmpeg', '-nostdin', '-loglevel', 'error', '-threads', '2', '-y', '-f', 'concat', '-safe', '0',
-                        '-i', os.path.join(parts, 'list.txt'), '-c', 'copy', '-movflags', '+faststart', tmp],
-                       check=True, timeout=1800)
+        p = subprocess.Popen(['nice', 'ionice', '-c3', 'ffmpeg', '-nostdin', '-loglevel', 'error', '-threads', '2', '-y',
+                              '-f', 'mpegts', '-i', 'pipe:0', '-c', 'copy', '-f', 'mp4', tmp], stdin=subprocess.PIPE)
+        t0, sent = time.time(), 0
+        for u in urls:
+            data = get(u)
+            p.stdin.write(data)
+            sent += len(data)
+            ahead = sent / (RATE_MB * 1e6) - (time.time() - t0)
+            if ahead > 0:
+                time.sleep(ahead)
+        p.stdin.close()
+        if p.wait(timeout=1800) != 0:
+            raise RuntimeError(f'ffmpeg 結束碼 {p.returncode}')
         os.rename(tmp, os.path.join(VDIR, f'{vid}.mp4'))
         return len(urls)
     finally:
-        shutil.rmtree(parts, ignore_errors=True)
+        if p and p.poll() is None:
+            p.kill()
+            p.wait()
         if os.path.exists(tmp):
             os.remove(tmp)
 
@@ -403,7 +411,8 @@ def run_continue(a):
     ret = 0
     with ThreadPoolExecutor(DOWNLOAD_WORKERS) as ex:
         while True:
-            while stop is None and len(running) < (1 if live_now() else DOWNLOAD_WORKERS):
+            # 有直播、或白天 09:00～18:00 只同時 1 支（infra 2026-12-30）
+            while stop is None and len(running) < (1 if live_now() or 9 <= time.localtime().tm_hour < 18 else DOWNLOAD_WORKERS):
                 vid = next_vid()
                 if not vid:
                     break
