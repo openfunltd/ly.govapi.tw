@@ -71,32 +71,37 @@ def aggregate(R):
     """每個會議代碼一筆；回傳 (會議 dict, 統計文字)"""
     # 聯席會議的委員會順序：第一個是召集委員會，會次也是各召集委員會分開編，所以「內政、司法及法制第1次」和
     # 「司法及法制、內政第1次」可能是兩場（例：聯席會議-7-6-15,36-1 是 2010-11-08，-36,15-1 是 11-18，IVOD 也是兩場）。
-    # 內文標題照印的順序；同一組委員會、同一會次的不同順序，日期有重疊才當成同一場（以內文最常見的順序為準）。
+    # 內文標題照印的順序；同一組委員會、同一會次的不同順序，日期有重疊才當成同一場（以內文最常見的順序為準）；
+    # 但同一天兩個委員會各自召集的話，主席不同（召集委員會的召集委員主持）就是兩場（例：聯席會議-7-1-36,15-1 主席吳清池、
+    # -15,36-1 主席李嘉進，都是 2008-05-12，地點也不同）。
     # 目次、索引列的順序常跟內文不同：同一組委員會、同一會次只有一場時對到那一場
     def skey(r):
         return (r['屆'], r['會期'], tuple(sorted(map(str, r['委員會代號']))), r['會次'])
 
 
-    body_orders = collections.defaultdict(lambda: collections.defaultdict(lambda: {'n': 0, 'dates': set()}))
+    body_orders = collections.defaultdict(lambda: collections.defaultdict(lambda: {'n': 0, 'dates': set(), 'chairs': set()}))
     for r in R:
         if r['種類'] == '聯席會議' and r['會議代碼'] and r['位置'] == 'body':
             o = body_orders[skey(r)][','.join(map(str, r['委員會代號']))]
             o['n'] += 1
             o['dates'].update(r.get('日期') or [])
+            if r['kind'] == '紀錄' and r.get('主席'):
+                o['chairs'].add(r['主席'])
     canon = {}          # 原代碼 → 採用的代碼
     groups_of = {}      # skey → [採用的代碼, ...]
     for k, orders in body_orders.items():
-        clusters = []   # [[order, ...], dates]
+        clusters = []   # [[order, ...], dates, chairs]
         for order, o in sorted(orders.items(), key=lambda kv: -kv[1]['n']):
             for c in clusters:
-                if not o['dates'] or not c[1] or (o['dates'] & c[1]):
+                if (not o['dates'] or not c[1] or (o['dates'] & c[1])) and not (o['chairs'] and c[2] and not (o['chairs'] & c[2])):
                     c[0].append(order)
                     c[1] |= o['dates']
+                    c[2] |= o['chairs']
                     break
             else:
-                clusters.append([[order], set(o['dates'])])
+                clusters.append([[order], set(o['dates']), set(o['chairs'])])
         groups_of[k] = []
-        for orders_in, _ in clusters:
+        for orders_in, _, _ in clusters:
             rep = f"聯席會議-{k[0]}-{k[1]}-{orders_in[0]}-{k[3]}"
             groups_of[k].append(rep)
             for order in orders_in:
