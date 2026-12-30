@@ -1,7 +1,7 @@
 """補下載舊的 Full 影片給畫面分析（cron/1hr/ivod-frames.php → run-frames.py 會接手分析、跑完刪影片）。
 
 新影片由 ivod-wav-full.php 轉 wav 時順便存下；這支補 cron 接上之前就轉完的。
-  - 長期回補同時抓 DOWNLOAD_WORKERS（2）支，每支的 TS 分段依序下載（IVOD 影片是中華電信的服務、立法院付固定年費，2026-12-29），1M 畫質；6632（2013-09）以前的舊影片只有 300K，改抓 300K（見 FIRST_1M_ID）
+  - 長期回補同時抓 DOWNLOAD_WORKERS（2）支（有直播時 1 支），每支的 TS 分段依序下載（IVOD 影片是中華電信的服務、立法院付固定年費，2026-12-29），1M 畫質；6632（2013-09）以前的舊影片只有 300K，改抓 300K（見 FIRST_1M_ID）
   - 存到 IVOD_VIDEO_DIR（預設 imports/ivod/video-cache）/{id}.mp4；分段先放 {id}.parts/，接好才改名，失敗就清掉
   - video-cache 裡待分析的影片超過 --max-gb（預設 8）就等分析消化；系統碟剩不到 50GB 就停
   - 已分析過（frames/{id}/result.json）、已經在 video-cache、失敗 3 次的跳過
@@ -148,7 +148,19 @@ def has_ai_transcript(vid):
 
 
 QUEUE_ORDER = 'no-ai-first'
-DOWNLOAD_WORKERS = 2     # 長期回補同時下載幾支（--continue）；每支的 TS 分段還是依序下載
+DOWNLOAD_WORKERS = 2     # 長期回補同時下載幾支（--continue）；每支的 TS 分段還是依序下載；有直播時只 1 支（見 live_now()）
+
+
+def live_now():
+    """有沒有直播（跟 whisper-transcript.php live_lane_free() 同一個判斷）：讀 cron/1min/live-asr-guard.php 每分鐘寫的
+    /tmp/lyapi-live-status.json，live-asr.php 在跑、或 5 分鐘內有直播錄音就算有；狀態檔超過 3 分鐘沒更新也當作有。
+    有直播時只同時下載 1 支，把磁碟 IO 讓給即時轉錄（infra 2026-12-30：12-30 09:30 兩支同時合併寫檔時 load 衝高、即時轉錄暫停）"""
+    try:
+        st = json.load(open('/tmp/lyapi-live-status.json'))
+    except (OSError, ValueError):
+        return True
+    now = time.time()
+    return now - st.get('at', 0) > 180 or bool(st.get('live_asr_running')) or now - st.get('latest_recording', 0) < 300
 
 # 歷史 IVOD 補 AI 逐字稿（2026-12-25 Ronny 決定、infra 同意）：還沒有 AI 逐字稿的影片下載完，從 mp4 抽 wav 放 wav/，
 # whisper-transcript.php 把這些歷史 wav 送 asr-tool（2026-12-28 起全天，見那邊的說明），做完就刪 wav。不另外向立法院下載。
@@ -391,7 +403,7 @@ def run_continue(a):
     ret = 0
     with ThreadPoolExecutor(DOWNLOAD_WORKERS) as ex:
         while True:
-            while stop is None and len(running) < DOWNLOAD_WORKERS:
+            while stop is None and len(running) < (1 if live_now() else DOWNLOAD_WORKERS):
                 vid = next_vid()
                 if not vid:
                     break
