@@ -58,7 +58,15 @@ $start_back = intval(getenv('LIVE_ASR_START_BACK') ?: 0);
 // 12-23 試跑時 ccdata 一支 2.4 小時的錄影排在前面，我們的 job 等了 277 秒，5 場一起停住
 $job_timeout = intval(getenv('LIVE_ASR_JOB_TIMEOUT') ?: 120);
 define('STREAM_MAX_LAG', intval(getenv('LIVE_ASR_STREAM_MAX') ?: 60));   // LIVE_ASR_STREAM_MAX=180：落後 3 分鐘內都把「確定位置～現在」整段送（多場同時跑時一個 job 多處理一點，省固定開銷）
-define('STREAM_FORCE', 30);   // 一句話講超過這麼久（只有一句、整段都還在講）就直接定案，不然確定位置一直不前進
+define('STREAM_FORCE', 30);
+// LIVE_ASR_SPK_CONTEXT=60：暫定字模式每次多送「確定位置」前面最多這麼多秒給 pyannote，whisper 用 asr-tool 的 asr_start 只轉新的部分
+// （internal-api dfbfb3f）。短音訊算出的 speaker embedding 不準（每段約 7 秒時有名字的發言時間 55%，約 63 秒 84%），多送前文讓講者比對準一點。
+// LIVE_ASR_SPK_ROOMS：只有這些會議室這樣送（逗號分隔，會議室編號（key 的 - 前面）或完整 key；all＝全部）；沒設 LIVE_ASR_SPK_CONTEXT 就跟原本一樣。
+// 同時 SPK_BUSY_ROOMS 間以上在轉時，每 SPK_EVERY 段才送一次前文（即時通道忙碌比例壓在 70% 以下，infra 2026-12-30）
+define('SPK_CONTEXT', floatval(getenv('LIVE_ASR_SPK_CONTEXT') ?: 0));
+define('SPK_ROOMS', array_filter(explode(',', getenv('LIVE_ASR_SPK_ROOMS') ?: 'all')));
+define('SPK_BUSY_ROOMS', 3);
+define('SPK_EVERY', 3);   // 一句話講超過這麼久（只有一句、整段都還在講）就直接定案，不然確定位置一直不前進
 define('BIG_MAX', intval(getenv('LIVE_ASR_BIG_MAX') ?: 300));   // 落後很多（剛啟動、asr-tool 卡住後）就一次送大段，預設最長約 5 分鐘：job 少、pyannote 分群與聲紋比對也比較準
 
 /** 依落後秒數決定這段切多長：[最短, 目標, 最長] */
@@ -316,8 +324,17 @@ while (!$shutdown) {
         }
         $stream = STREAM && !$final && $lag < STREAM_MAX_LAG;
         $range = $stream ? [0, 0, STREAM_MAX_LAG] : cutRange($lag);
+        $ctx = 0;   // 多送給 pyannote 的前文秒數（見 SPK_CONTEXT）
+        if ($stream and SPK_CONTEXT > 0 and $r['cursor'] > 1
+                and (in_array('all', SPK_ROOMS) or in_array($key, SPK_ROOMS) or in_array(explode('-', $key)[0], SPK_ROOMS))) {
+            $n = $rooms[$key]['spk_n'] = ($r['spk_n'] ?? 0) + 1;
+            if (count($cands) < SPK_BUSY_ROOMS or $n % SPK_EVERY == 1) {
+                $ctx = round(min(SPK_CONTEXT, $r['cursor']), 3);
+            }
+        }
         try {
-            [$wav, $dur] = pendingAudio($key, $files, $r['cursor'], $range[2]);
+            [$wav, $dur] = pendingAudio($key, $files, $r['cursor'] - $ctx, $range[2] + $ctx);
+            $dur -= $ctx;   // 之後的 $dur、$cut 都是確定位置以後的新音訊
         } catch (Exception $e) {
             continue;   // 小段剛好被 worker 合併刪掉，下一輪重抓清單
         }
@@ -346,13 +363,16 @@ while (!$shutdown) {
                 sleep(60);
             }
             $name = sprintf('live-asr-%s-%s-%d.wav', $r['ymd'], $key, $r['cursor'] * 1000);
-            system(sprintf('nice ffmpeg -nostdin -loglevel error -threads 2 -t %.3f -i %s -c copy -y %s', $cut, escapeshellarg($wav), escapeshellarg("{$asr_input_dir}/{$name}")));
-            $sent = $cut;
+            system(sprintf('nice ffmpeg -nostdin -loglevel error -threads 2 -t %.3f -i %s -c copy -y %s', $ctx + $cut, escapeshellarg($wav), escapeshellarg("{$asr_input_dir}/{$name}")));
+            $sent = $ctx + $cut;
             $t_submit = microtime(true);
             // priority=live：asr-tool 的即時通道（internal-api c94fc8c），一般工作（Clip、Full、ccdata）同時只跑 1 支、
             // 即時工作有空的通道就直接跑，不用等前面整支錄音轉完。只有直播段落帶這個，長錄音不要帶（會佔住即時通道）
-            [$code, $job] = asr('POST', '/jobs', ['tool' => 'pipeline', 'input' => "local:{$name}", 'priority' => 'live',
-                'params' => ['language' => 'zh', 'model_id' => 'medium', 'return_embeddings' => true]]);
+            $params = ['language' => 'zh', 'model_id' => 'medium', 'return_embeddings' => true];
+            if ($ctx > 0) {
+                $params['asr_start'] = $ctx;
+            }
+            [$code, $job] = asr('POST', '/jobs', ['tool' => 'pipeline', 'input' => "local:{$name}", 'priority' => 'live', 'params' => $params]);
             $res = null;
             $t_start = null;
             $stages = [];   // 各階段（pyannote、whisper…）第一次看到的時間，算各自花多久
@@ -403,7 +423,10 @@ while (!$shutdown) {
             }
             $segs = [];
             foreach ($res->result->segments ?? [] as $s) {
-                $segs[] = ['start' => round($r['cursor'] + $s->start, 2), 'end' => round($r['cursor'] + $s->end, 2),
+                if ($ctx > 0 and $s->end <= $ctx + 0.1) {
+                    continue;   // 前文（已經確定過的部分）不重複收
+                }
+                $segs[] = ['start' => round($r['cursor'] - $ctx + $s->start, 2), 'end' => round($r['cursor'] - $ctx + $s->end, 2),
                     'text' => $s->text, 'speaker' => $s->speaker ?? null];
             }
             usort($segs, fn($a, $b) => $a['start'] <=> $b['start']);
@@ -422,6 +445,8 @@ while (!$shutdown) {
                     $cut = $prov['start'] - $r['cursor'];
                 } elseif ($segs) {
                     $cut = end($segs)['end'] - $r['cursor'];
+                } elseif ($ctx > 0 and $cut < 6) {
+                    $cut = 0;   // 送了前文、新音訊又短：asr_start 落在最後幾秒 pyannote 可能沒判斷到說話而回空，確定位置不前進，下次同一點再送
                 } else {
                     $cut = max(0, $cut - 2);   // 沒人講話：確定到現在前 2 秒（留一點給剛開口的字）
                 }
@@ -437,7 +462,7 @@ while (!$shutdown) {
             }
             $rec += ['segments' => $segs, 'speakers' => $speakers, 'submitted_at' => date('c', (int)$t_submit),
                 'wait' => round(($t_start ?: $t_done) - $t_submit, 1), 'proc' => round($t_done - ($t_start ?: $t_submit), 1),
-                'job' => $job->job_id ?? null, 'sent_seconds' => round($sent, 1),
+                'job' => $job->job_id ?? null, 'sent_seconds' => round($sent, 1), 'spk_context' => $ctx,
                 'stages' => array_map(fn($t) => round($t - $t_submit, 1), $stages) + ['done' => round($t_done - $t_submit, 1)]];
         }
         @mkdir($r['out'], 0775, true);
