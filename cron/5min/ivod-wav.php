@@ -175,39 +175,45 @@ function download_ts_parallel($m3u8_url, $ts_list, $cache_dir, $proxy_urls) {
 // 要設 IVOD_VIDEO_DIR 才保留；待分析的影片超過 IVOD_VIDEO_MAX_GB（預設 20）或硬碟剩不到 IVOD_VIDEO_MIN_FREE_GB（預設 50）就先不留，免得分析停擺時塞滿系統碟（12/15 爆滿過）。
 // 目錄放不公開的固定位置（例 imports/ivod/video-cache）：lydata/ 會直接公開，/tmp 開機和過期會被清。
 // 保留失敗只記 log，不影響 wav（ASR 照常）
-function keep_video($video_id, $mylist) {
+// 回傳這支 Full 要保留的 mp4 路徑；沒設 IVOD_VIDEO_DIR、待分析影片太多或硬碟不夠時回傳 null（只記 log）
+function video_target($video_id) {
     $dir = getenv('IVOD_VIDEO_DIR');
-    if (!$dir) return;
-    try {
-        if (!is_dir($dir)) mkdir($dir, 0777, true);
-        $used = 0;
-        foreach (glob("{$dir}/*.mp4") as $f) $used += filesize($f);
-        $max = floatval(getenv('IVOD_VIDEO_MAX_GB') ?: 20) * 1e9;
-        if ($used > $max) {
-            error_log("Full {$video_id}: 待分析影片已有 " . round($used / 1e9, 1) . " GB，這支不保留影片");
-            return;
-        }
-        $free = disk_free_space($dir);
-        $min_free = floatval(getenv('IVOD_VIDEO_MIN_FREE_GB') ?: 50) * 1e9;
-        if ($free !== false and $free < $min_free) {
-            error_log("Full {$video_id}: 硬碟只剩 " . round($free / 1e9, 1) . " GB，這支不保留影片");
-            return;
-        }
-        $mp4 = "{$dir}/{$video_id}.mp4";
-        $cmd = sprintf('nice timeout -k 15 1800 ffmpeg -nostdin -loglevel error -y -f concat -safe 0 -i %s -c copy -movflags +faststart %s 2>&1',
-            escapeshellarg($mylist), escapeshellarg("{$mp4}.tmp.mp4"));
-        exec($cmd, $output, $ret);
-        if ($ret !== 0) {
-            @unlink("{$mp4}.tmp.mp4");
-            error_log("Full {$video_id}: 保留影片失敗 (exit {$ret}): " . implode(' ', array_slice($output, -3)));
-            return;
-        }
-        rename("{$mp4}.tmp.mp4", $mp4);
-    } catch (Throwable $e) {
-        // 中斷（被砍）時留下的 .tmp.mp4 由 imports/ivod/run-frames.py 清（超過 2 小時沒動）
-        if (isset($mp4)) @unlink("{$mp4}.tmp.mp4");
-        error_log("Full {$video_id}: 保留影片失敗: " . $e->getMessage());
+    if (!$dir) return null;
+    if (!is_dir($dir)) mkdir($dir, 0777, true);
+    $used = 0;
+    foreach (glob("{$dir}/*.mp4") as $f) $used += filesize($f);
+    $max = floatval(getenv('IVOD_VIDEO_MAX_GB') ?: 20) * 1e9;
+    if ($used > $max) {
+        error_log("Full {$video_id}: 待分析影片已有 " . round($used / 1e9, 1) . " GB，這支不保留影片");
+        return null;
     }
+    $free = disk_free_space($dir);
+    $min_free = floatval(getenv('IVOD_VIDEO_MIN_FREE_GB') ?: 50) * 1e9;
+    if ($free !== false and $free < $min_free) {
+        error_log("Full {$video_id}: 硬碟只剩 " . round($free / 1e9, 1) . " GB，這支不保留影片");
+        return null;
+    }
+    return "{$dir}/{$video_id}.mp4";
+}
+
+// TS 分段 → wav（16k 單聲道）；$mp4_tmp 不是 null 時同一個 ffmpeg 同時輸出 mp4（-c copy），分段只讀一次。
+// mp4 只給畫面分析、抽音訊用，不加 +faststart（會把整個檔再重寫一次）；ffmpeg 用 ionice -c3，磁碟讓給即時轉錄等作業
+function ffmpeg_wav($mylist, $wav_tmp, $mp4_tmp, $limit_sec) {
+    $out = sprintf('-map 0:a:0 -vn -acodec pcm_s16le -ar 16000 -ac 1 -f wav %s', escapeshellarg($wav_tmp));
+    if ($mp4_tmp) {
+        $out .= sprintf(' -map 0:v:0? -map 0:a:0? -c copy -f mp4 %s', escapeshellarg($mp4_tmp));
+    }
+    // 保險：ffmpeg 一律限制 CPU 時間與虛擬記憶體（Clip 20 分鐘、Full 90 分鐘；3 GB），
+    // 就算清單再出問題也只會失敗，不會把整台機器拖垮
+    $cmd = sprintf(
+        'bash -c %s 2>&1',
+        escapeshellarg(sprintf(
+            'ulimit -v 3000000; exec timeout -k 15 %d nice ionice -c3 ffmpeg -nostdin -loglevel error -y -f concat -safe 0 -i %s %s',
+            $limit_sec, escapeshellarg($mylist), $out
+        ))
+    );
+    exec($cmd, $output, $ret);
+    return [$ret, $output];
 }
 
 function download_ivod_to_wav($video_id, $type, $wav_path, $proxy_urls) {
@@ -219,6 +225,7 @@ function download_ivod_to_wav($video_id, $type, $wav_path, $proxy_urls) {
     }
     if (!file_exists($cache_dir)) mkdir($cache_dir, 0777, true);
 
+    $mp4 = null;
     try {
         [$m3u8_url, $ts_list] = get_m3u8($video_id, $type);
         $files = download_ts_parallel($m3u8_url, $ts_list, $cache_dir, $proxy_urls);
@@ -229,27 +236,29 @@ function download_ivod_to_wav($video_id, $type, $wav_path, $proxy_urls) {
         file_put_contents($mylist, implode("\n", array_map(fn($f) => "file '$f'", $files)) . "\n");
 
         $wav_tmp = $wav_path . '.tmp';
-        // 保險：ffmpeg 一律限制 CPU 時間與虛擬記憶體（Clip 20 分鐘、Full 90 分鐘；3 GB），
-        // 就算清單再出問題也只會失敗，不會把整台機器拖垮
         $limit_sec = $type === 'Full' ? 5400 : 1200;
-        $cmd = sprintf(
-            'bash -c %s 2>&1',
-            escapeshellarg(sprintf(
-                'ulimit -v 3000000; exec timeout -k 15 %d ffmpeg -nostdin -loglevel error -y -f concat -safe 0 -i %s -vn -acodec pcm_s16le -ar 16000 -ac 1 -f wav %s',
-                $limit_sec, escapeshellarg($mylist), escapeshellarg($wav_tmp)
-            ))
-        );
-        exec($cmd, $output, $ret);
+        // Full 另外保留 mp4 給畫面分析（目錄放不公開的固定位置，例 imports/ivod/video-cache：lydata/ 會直接公開，/tmp 開機和過期會被清）
+        $mp4 = $type === 'Full' ? video_target($video_id) : null;
+        [$ret, $output] = ffmpeg_wav($mylist, $wav_tmp, $mp4 ? "{$mp4}.tmp.mp4" : null, $limit_sec);
+        if ($ret !== 0 and $mp4) {
+            // 保留影片失敗不影響 wav：只轉 wav 再試一次
+            error_log("Full {$video_id}: 保留影片失敗 (exit {$ret}): " . implode(' ', array_slice($output, -3)));
+            @unlink("{$mp4}.tmp.mp4");
+            $mp4 = null;
+            [$ret, $output] = ffmpeg_wav($mylist, $wav_tmp, null, $limit_sec);
+        }
 
         if ($ret !== 0 || !file_exists($wav_tmp) || filesize($wav_tmp) < 10000) {
             @unlink($wav_tmp);
             throw new Exception("ffmpeg failed (exit {$ret}): " . implode(' ', array_slice($output, -3)));
         }
         rename($wav_tmp, $wav_path);
-        if ($type === 'Full') {
-            keep_video($video_id, $mylist);
+        if ($mp4) {
+            rename("{$mp4}.tmp.mp4", $mp4);
         }
     } finally {
+        // 中斷（被砍）時留下的 .tmp.mp4 由 imports/ivod/run-frames.py 清（超過 2 小時沒動）
+        if ($mp4) @unlink("{$mp4}.tmp.mp4");
         // 清理 cache
         foreach (glob($cache_dir . '/*') as $f) @unlink($f);
         @rmdir($cache_dir);
